@@ -41,12 +41,15 @@ private struct DeskRoot: View {
         ZStack {
             Group {
                 if let remote = store.remote {
-                    RemoteViewer(url: remote.url, targetName: remote.name, requiresApproval: remote.requiresApproval) {
+                    RemoteViewer(url: remote.url, targetName: remote.name, requiresApproval: remote.requiresApproval,
+                                 refreshEndpoint: remote.refreshEndpoint) {
                         if store.remote?.id == remote.id { store.disconnect() }
                     }.id(remote.id)
+                } else if let limit = store.deviceLimit {
+                    DeviceReplacementView(limit: limit)
                 } else if store.account == nil {
                     if store.page == .pairing {
-                        NavigationStack { PairingView().navigationTitle("临时协助") }
+                        DeskNavigation { PairingView().navigationTitle("临时协助") }
                     } else { LoginView() }
                 } else {
                     dashboard
@@ -78,6 +81,13 @@ private struct DeskRoot: View {
         }
         .onAppear { store.restore() }
         .task { await store.poll() }
+        .task(id: pushDeviceID) {
+            let id = pushDeviceID
+            guard !id.isEmpty else { return }
+            await store.updates.watch(deviceID: id) {
+                if store.deviceID == id { await store.revoked() }
+            }
+        }
         #if os(iOS)
         .task(id: phase == .background) {
             if phase != .background { await store.pollLAN() }
@@ -87,60 +97,96 @@ private struct DeskRoot: View {
         #endif
         .task(id: store.pairing?.sessionToken) {
             guard let session = store.pairing else { return }
-            let remaining = max(0, session.expiresAt - Date().timeIntervalSince1970)
-            do { try await Task.sleep(for: .seconds(remaining)) } catch { return }
+            let expiration = Date(timeIntervalSince1970: session.expiresAt)
+            while expiration > Date() {
+                let remaining = max(0, min(60, expiration.timeIntervalSinceNow))
+                do { try await Task.sleep(nanoseconds: UInt64(remaining * 1_000_000_000)) }
+                catch { return }
+            }
             if store.pairing?.sessionToken == session.sessionToken { store.endPairing() }
         }
         .alert("SteedDesk", isPresented: Binding(get: { store.error != nil }, set: { if !$0 { store.error = nil } })) {
             Button("好") { store.error = nil }
         } message: { Text(store.error ?? "") }
         #if os(iOS)
-        .onChange(of: phase) { _, new in
+        .onValueChange(of: phase) { new in
             if new == .background { store.background() }
         }
         #endif
     }
 
+    private var pushDeviceID: String {
+        #if os(iOS)
+        if phase == .background { return "" }
+        #endif
+        return store.deviceID
+    }
+
     @ViewBuilder private var dashboard: some View {
         if store.pairing != nil {
-            NavigationStack { PairingView().navigationTitle("临时协助") }
+            DeskNavigation { PairingView().navigationTitle("临时协助") }
         } else {
             #if os(iOS)
             if sizeClass == .compact {
                 TabView(selection: $store.page) {
                     ForEach(Page.allCases) { page in
-                        NavigationStack { content(page) }
+                        DeskNavigation { content(page) }
                             .tabItem { Label(page.rawValue, systemImage: page.icon) }.tag(page)
                     }
                 }
-            } else { split }
+            } else if #available(iOS 16, *) {
+                split
+            } else {
+                NavigationView {
+                    sidebar
+                    content(store.page)
+                }
+                .navigationViewStyle(.columns)
+            }
             #else
             split
             #endif
         }
     }
 
+    @available(iOS 16, *)
     private var split: some View {
         NavigationSplitView {
-            List(selection: Binding<Page?>(get: { store.page }, set: { if let page = $0 { store.page = page } })) {
-                ForEach(Page.allCases) { page in
-                    Label(page.rawValue, systemImage: page.icon).tag(page)
+            sidebar.navigationSplitViewColumnWidth(min: 180, ideal: 212, max: 290)
+        } detail: { content(store.page) }
+    }
+
+    private var sidebar: some View {
+        Group {
+            if #available(iOS 16, macOS 13, *) {
+                List(selection: Binding<Page?>(get: { store.page }, set: { if let page = $0 { store.page = page } })) {
+                    ForEach(Page.allCases) { page in
+                        Label(page.rawValue, systemImage: page.icon).tag(page)
+                    }
+                }
+            } else {
+                // List selection requires edit mode on iPadOS 15.
+                List(Page.allCases) { page in
+                    Button { store.page = page } label: {
+                        Label(page.rawValue, systemImage: page.icon)
+                    }
+                    .listRowBackground(store.page == page ? Color.accentColor.opacity(0.15) : Color.clear)
+                    .accessibilityAddTraits(store.page == page ? .isSelected : [])
                 }
             }
-            .listStyle(.sidebar)
-            .safeAreaInset(edge: .top) {
-                HStack(spacing: 10) {
-                    DeskLogo(size: 34)
-                    Text("SteedDesk").font(.title2.bold())
-                    Spacer()
-                }.padding()
-            }
-            .safeAreaInset(edge: .bottom) {
-                Label(store.account?.user.email ?? "", systemImage: "person.circle")
-                    .font(.callout).lineLimit(1).truncationMode(.middle).padding()
-            }
-            .navigationSplitViewColumnWidth(min: 180, ideal: 212, max: 290)
-        } detail: { content(store.page) }
+        }
+        .listStyle(.sidebar)
+        .safeAreaInset(edge: .top) {
+            HStack(spacing: 10) {
+                DeskLogo(size: 34)
+                Text("SteedDesk").font(.title2.bold())
+                Spacer()
+            }.padding()
+        }
+        .safeAreaInset(edge: .bottom) {
+            Label(store.account?.user.email ?? "", systemImage: "person.circle")
+                .font(.callout).lineLimit(1).truncationMode(.middle).padding()
+        }
     }
 
     private func content(_ page: Page) -> some View {
@@ -149,6 +195,7 @@ private struct DeskRoot: View {
             case .devices: DevicesView()
             case .pairing: PairingView()
             case .settings: SettingsView()
+            case .about: AboutView(updates: store.updates)
             }
         }.navigationTitle(page.rawValue)
     }

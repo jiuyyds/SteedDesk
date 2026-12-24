@@ -5,7 +5,7 @@ struct LANPreference: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             Toggle("连接时优先使用局域网", isOn: $store.preferLAN)
-            Text("适用于同账号和配对码连接。直连使用明文传输，请仅在可信网络中启用。")
+            Text("局域网直连使用明文传输，请仅在可信网络中启用。")
                 .font(.caption).foregroundStyle(.secondary)
         }
     }

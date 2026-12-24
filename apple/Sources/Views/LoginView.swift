@@ -60,7 +60,7 @@ struct LoginView: View {
                         Text("密码").tag(true)
                     }
                     .pickerStyle(.segmented).labelsHidden()
-                    .onChange(of: usePassword) { _, _ in info = nil }
+                    .onValueChange(of: usePassword) { _ in info = nil }
 
                     VStack(alignment: .leading, spacing: 14) {
                         field("邮箱") {
@@ -85,7 +85,7 @@ struct LoginView: View {
                                         #if os(iOS)
                                         .keyboardType(.numberPad)
                                         #endif
-                                        .onChange(of: code) { _, value in
+                                        .onValueChange(of: code) { value in
                                             code = String(value.filter { $0.isASCII && $0.isNumber }.prefix(6))
                                         }
                                     TimelineView(.periodic(from: .now, by: 1)) { clock in
@@ -126,7 +126,7 @@ struct LoginView: View {
                 .padding(16)
                 .frame(maxWidth: .infinity, minHeight: proxy.size.height)
             }
-            .scrollDismissesKeyboard(.interactively)
+            .dismissKeyboardOnScroll()
             .background(
                 LinearGradient(colors: [.cyan.opacity(0.13), .blue.opacity(appearance == .dark ? 0.13 : 0.045)],
                                startPoint: .topLeading, endPoint: .bottomTrailing).ignoresSafeArea()
@@ -152,15 +152,62 @@ struct LoginView: View {
 
     private func submit() {
         store.perform("正在登录") {
-            let session: Account
-            if usePassword {
-                session = try await Core.call(register ? "register" : "login", ["email": address, "password": password])
-            } else {
-                session = try await Core.call("verify", ["email": address, "code": code])
-            }
+            let id = store.identities.loginID(for: address)
+            var fields = ["email": address]
+            fields["device_id"] = id
+            fields[usePassword ? "password" : "code"] = usePassword ? password : code
+            let action = usePassword ? (register ? "register" : "login") : "verify"
+            let session: Account = try await Core.call(action, fields)
             password = ""
             code = ""
-            try await store.signIn(session, name: deviceName, remember: remember)
+            try await store.signIn(session, id: id, name: deviceName, remember: remember)
         }
+    }
+}
+
+struct DeviceReplacementView: View {
+    @EnvironmentObject private var store: DeskStore
+    let limit: DeviceLimit
+    @State private var replacing: Device?
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                Label("设备数量已达上限", systemImage: "desktopcomputer.trianglebadge.exclamationmark")
+                    .font(.title2.bold())
+                Text("此账号最多可绑定 \(limit.maxDevices) 台设备。选择要移除的设备，确认后本机将占用它的位置。")
+                    .foregroundStyle(.secondary)
+                ForEach(Array(limit.devices.enumerated()), id: \.element.id) { index, device in
+                    Button { replacing = device } label: {
+                        HStack(spacing: 12) {
+                            Text("#\(index + 1)").font(.headline.monospacedDigit()).foregroundStyle(.secondary)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(device.deviceName).font(.headline)
+                                Text([device.hostname, device.os, device.virtualIp].compactMap { $0 }.joined(separator: " · "))
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Text(device.isOnline(at: Date().timeIntervalSince1970) ? "在线" : "离线")
+                                .font(.caption).foregroundStyle(.secondary)
+                            Image(systemName: "chevron.right").foregroundStyle(.tertiary)
+                        }
+                        .padding(12)
+                        .background(.quaternary, in: RoundedRectangle(cornerRadius: 12))
+                        .contentShape(Rectangle())
+                    }.buttonStyle(.plain)
+                }
+                Button("取消登录", role: .cancel, action: store.cancelLogin)
+                    .buttonStyle(.bordered).frame(maxWidth: .infinity)
+            }
+            .padding(24).frame(maxWidth: 510).frame(maxWidth: .infinity)
+        }
+        .confirmationDialog("移除设备并继续登录？", isPresented: Binding(
+            get: { replacing != nil }, set: { if !$0 { replacing = nil } }
+        ), titleVisibility: .visible, presenting: replacing) { device in
+            Button("移除 \(device.deviceName) 并登录", role: .destructive) {
+                store.perform("正在绑定本机") { try await store.replace(device) }
+            }
+            Button("取消", role: .cancel) {}
+        } message: { _ in Text("这会让所选设备退出登录，并断开它正在进行的远程连接。") }
     }
 }

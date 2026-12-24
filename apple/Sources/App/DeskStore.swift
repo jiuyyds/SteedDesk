@@ -5,12 +5,14 @@ enum Page: String, CaseIterable, Identifiable {
     case devices = "我的设备"
     case pairing = "临时协助"
     case settings = "设置"
+    case about = "关于"
     var id: Self { self }
     var icon: String {
         switch self {
         case .devices: return "desktopcomputer"
         case .pairing: return "link"
         case .settings: return "gearshape"
+        case .about: return "info.circle"
         }
     }
 }
@@ -20,6 +22,7 @@ struct RemoteSession: Identifiable {
     let name: String
     let url: URL
     var requiresApproval = false
+    var refreshEndpoint: ViewerSession.RefreshEndpoint?
 }
 
 @MainActor
@@ -29,6 +32,9 @@ final class DeskStore: ObservableObject {
     @Published private(set) var activity: String?
     @Published private(set) var account: Account?
     @Published private(set) var devices: [Device] = []
+    @Published private(set) var deviceLimit: DeviceLimit?
+    @Published private(set) var probes: [String: SpeedProbe] = [:]
+    let updates = DeskUpdates()
     @Published private(set) var pairing: Pairing?
     @Published private(set) var peer: String?
     @Published private(set) var remote: RemoteSession?
@@ -61,6 +67,7 @@ final class DeskStore: ObservableObject {
 
     #if os(macOS)
     let host = MacHost()
+    let hotkeys = QuickConnectHotkeys()
     @Published private(set) var controlled = false
     #else
     var controlled: Bool { false }
@@ -77,6 +84,16 @@ final class DeskStore: ObservableObject {
     private var needsSharingSync = false
     private var meshIssue: String?
     private var refreshTask: Task<Account, Error>?
+    private var deviceRevision = 0
+
+    private struct Login {
+        let session: Account
+        let id: String
+        let name: String
+        let remember: Bool
+        let issued = Date()
+    }
+    private var pendingLogin: Login?
 
     init() {
         #if os(macOS)
@@ -87,6 +104,7 @@ final class DeskStore: ObservableObject {
         name = UserDefaults.standard.string(forKey: "deviceName") ?? fallback
         #if os(macOS)
         host.$controller.map { $0 != nil }.assign(to: &$controlled)
+        hotkeys.onTrigger = { [weak self] slot in self?.quickConnect(slot) }
         #endif
     }
 
@@ -106,6 +124,8 @@ final class DeskStore: ObservableObject {
         }
     }
 
+    let identities = DeviceIdentities()
+
     func restore() {
         guard restoring else { return }
         restoring = false
@@ -113,7 +133,22 @@ final class DeskStore: ObservableObject {
             guard let token = try Keychain.load() else { return }
             do {
                 let session: Account = try await Core.call("refresh", ["token": token])
-                try await self.signIn(session, name: self.name, remember: true)
+                // Refresh rotates the token. Never register a deleted device during restore.
+                try Keychain.save(session.refreshToken)
+                guard let id = self.identities.savedID(for: session.user) else {
+                    throw DeskError("请重新登录", status: 401)
+                }
+                let rows: [Device] = try await Core.call("devices", ["token": session.accessToken])
+                guard let current = rows.first(where: { $0.id == id }) else {
+                    throw DeskError("设备已移除", status: 401, code: "DEVICE_REVOKED")
+                }
+                let login = Login(session: session, id: id, name: current.deviceName, remember: true)
+                _ = self.identities.remember(session.user, proposedID: id)
+                self.activate(login)
+                self.setDevices(rows)
+                self.needsSharingSync = current.allowRemote
+                try await self.joinAccountNetwork()
+                try await self.heartbeat()
             } catch let failure as DeskError where failure.status == 401 {
                 try Keychain.save(nil)
                 throw failure
@@ -121,18 +156,68 @@ final class DeskStore: ObservableObject {
         }
     }
 
-    func signIn(_ session: Account, name: String, remember: Bool) async throws {
+    func signIn(_ session: Account, id: String?, name: String, remember: Bool) async throws {
         stopHost()
-        self.remember = remember
-        try Keychain.save(remember ? session.refreshToken : nil)
-        let key = "device." + session.user.id
-        deviceID = UserDefaults.standard.string(forKey: key) ?? UUID().uuidString.lowercased()
-        UserDefaults.standard.set(deviceID, forKey: key)
-        setName(name)
-        account = session
-        refreshDate = Date().addingTimeInterval(session.expiresIn - 60)
+        // Registration can commit before the network drops. Retry with the same ID.
+        let stableID = identities.remember(session.user, proposedID: id)
+        let login = Login(session: session, id: stableID,
+                          name: name.trimmingCharacters(in: .whitespacesAndNewlines), remember: remember)
+        try await bind(login)
+    }
+
+    private func bind(_ login: Login, replacing id: String? = nil) async throws {
+        let cidr: String = try Core.local("address", ["id": login.id])
+        var fields: [String: Any] = [
+            "token": login.session.accessToken, "id": login.id, "ip": String(cidr.prefix { $0 != "/" }),
+            "name": login.name, "allow": false
+        ]
+        fields["evict_device_id"] = id
+        do {
+            let _: Device = try await Core.call("register_device", fields)
+        } catch let failure as DeskError where failure.code == "DEVICE_LIMIT_REACHED" {
+            guard let limit = failure.limit, !limit.devices.isEmpty else { throw failure }
+            pendingLogin = login
+            deviceLimit = limit
+            return
+        }
+        pendingLogin = nil
+        deviceLimit = nil
+        try Keychain.save(login.remember ? login.session.refreshToken : nil)
+        activate(login)
+        nextHeartbeat = Date().addingTimeInterval(120)
+        try await refresh()
+    }
+
+    private func activate(_ login: Login) {
+        remember = login.remember
+        deviceID = login.id
+        setName(login.name)
+        account = login.session
+        refreshDate = login.issued.addingTimeInterval(login.session.expiresIn - 60)
         page = .devices
-        try await register()
+        #if os(macOS)
+        hotkeys.setEnabled(true)
+        #endif
+    }
+
+    func replace(_ device: Device) async throws {
+        guard let login = pendingLogin, deviceLimit?.devices.contains(where: { $0.id == device.id }) == true else { return }
+        guard Date().timeIntervalSince(login.issued) < min(300, login.session.expiresIn) else {
+            cancelLogin()
+            throw DeskError("登录已过期，请重新登录")
+        }
+        do { try await bind(login, replacing: device.id) }
+        catch let failure as DeskError where failure.status == 401 {
+            cancelLogin()
+            throw failure
+        }
+    }
+
+    func cancelLogin() {
+        guard let login = pendingLogin else { return }
+        pendingLogin = nil
+        deviceLimit = nil
+        Task { let _: Bool? = try? await Core.call("logout", ["token": login.session.refreshToken]) }
     }
 
     private func setName(_ value: String) {
@@ -144,9 +229,9 @@ final class DeskStore: ObservableObject {
 
     // The server rotates a refresh token on every use. Share the in-flight
     // request with the heartbeat so a user action cannot consume it twice.
-    private func accessToken() async throws -> String {
+    private func accessToken(minimumValidity: TimeInterval = 0) async throws -> String {
         guard let current = account else { throw DeskError("请先登录") }
-        if refreshDate > Date() { return current.accessToken }
+        if refreshDate.timeIntervalSinceNow > minimumValidity { return current.accessToken }
         if let refreshTask { return try await refreshTask.value.accessToken }
         let task = Task<Account, Error> {
             let result: Account = try await Core.call("refresh", ["token": current.refreshToken])
@@ -165,22 +250,15 @@ final class DeskStore: ObservableObject {
         }
     }
 
-    private func register() async throws {
+    private func joinAccountNetwork() async throws {
         let token = try await accessToken()
-        let id = deviceID
-        let cidr: String = try await Core.call("address", ["id": id])
-        let ip = String(cidr.prefix { $0 != "/" })
+        let cidr: String = try Core.local("address", ["id": deviceID])
         let config: Bootstrap = try await Core.call("bootstrap", ["token": token])
-        guard account?.accessToken == token, pairing == nil else { return }
+        guard account?.accessToken == token, pairing == nil else { throw CancellationError() }
         try await startNetwork(config.mesh, cidr, config.peers)
-        let _: Device = try await Core.call("register_device", [
-            "token": token, "id": id, "ip": ip, "name": name, "allow": sharing
-        ])
-        guard account?.accessToken == token, pairing == nil else { return }
+        guard account?.accessToken == token, pairing == nil else { throw CancellationError() }
         bootstrap = config
-        localIP = ip
-        nextHeartbeat = Date().addingTimeInterval(30)
-        try await refresh()
+        localIP = String(cidr.prefix { $0 != "/" })
     }
 
     private func startNetwork(_ config: MeshCredentials, _ cidr: String, _ peers: [String],
@@ -196,46 +274,87 @@ final class DeskStore: ObservableObject {
         networkIssue = meshIssue
     }
 
+    private func setDevices(_ rows: [Device]) {
+        deviceRevision += 1
+        devices = rows
+        probes = probes.filter { id, _ in rows.contains { $0.id == id } }
+        if let current = rows.first(where: { $0.id == deviceID }), name != current.deviceName {
+            setName(current.deviceName)
+            #if os(macOS)
+            configureLANHost()
+            #endif
+        }
+    }
+
     func refresh() async throws {
         guard account != nil, pairing == nil else { return }
-        guard bootstrap != nil else { return try await register() }
+        if bootstrap == nil { try await joinAccountNetwork() }
         let token = try await accessToken()
+        let revision = deviceRevision
         let rows: [Device] = try await Core.call("devices", ["token": token])
-        guard account?.accessToken == token, pairing == nil else { return }
-        devices = rows.filter { $0.id != deviceID }.sorted { $0.lastSeenAt > $1.lastSeenAt }
+        guard account?.accessToken == token, pairing == nil, revision == deviceRevision else { return }
+        guard rows.contains(where: { $0.id == deviceID }) else {
+            await revoked()
+            return
+        }
+        setDevices(rows)
         networkIssue = meshIssue
     }
 
-    func remove(_ device: Device) async throws {
-        let _: Bool = try await Core.call("delete", ["token": try await accessToken(), "id": device.id])
-        devices.removeAll { $0.id == device.id }
+    func move(_ id: String, to target: String) async throws {
+        guard let ids = devices.moving(id, to: target) else { return }
+        let token = try await accessToken()
+        let rows: [Device] = try await Core.call("reorder", ["token": token, "device_ids": ids])
+        guard account?.accessToken == token else { return }
+        setDevices(rows)
     }
 
-    func update(name value: String) async throws {
+    func remove(_ device: Device) async throws {
+        guard device.id != deviceID else { return }
+        let token = try await accessToken()
+        let _: Bool = try await Core.call("delete", ["token": token, "id": device.id])
+        guard account?.accessToken == token else { return }
+        setDevices(devices.filter { $0.id != device.id })
+    }
+
+    func rename(_ device: Device, to value: String) async throws {
+        if device.id == deviceID { return try await update(name: value) }
         let trimmed = String(value.trimmingCharacters(in: .whitespacesAndNewlines).prefix(128))
         guard !trimmed.isEmpty else { throw DeskError("请输入设备名称") }
+        let token = try await accessToken()
+        let updated: Device = try await Core.call("update", ["token": token, "id": device.id, "name": trimmed])
+        guard account?.accessToken == token else { return }
+        setDevices(devices.map { $0.id == updated.id ? updated : $0 })
+    }
+
+    func update(name value: String? = nil) async throws {
         let id = deviceID
         let allow = sharing
-        let _: Device = try await Core.call("update", [
-            "token": try await accessToken(), "id": id, "name": trimmed, "allow": allow
-        ])
+        var fields: [String: Any] = ["token": try await accessToken(), "id": id, "allow": allow]
+        guard id == deviceID else { return }
+        if let value {
+            let trimmed = String(value.trimmingCharacters(in: .whitespacesAndNewlines).prefix(128))
+            guard !trimmed.isEmpty else { throw DeskError("请输入设备名称") }
+            fields["name"] = trimmed
+        }
+        let updated: Device = try await Core.call("update", fields)
         guard id == deviceID else { return }
         needsSharingSync = sharing != allow
-        setName(trimmed)
-        #if os(macOS)
-        configureLANHost()
-        #endif
+        setDevices(devices.map { $0.id == updated.id ? updated : $0 })
     }
 
     func signOut(revoke: Bool = true) async throws {
         let old = account
         let id = deviceID
         stopHost()
+        #if os(macOS)
+        hotkeys.setEnabled(false)
+        #endif
         remote = nil
         account = nil
         needsSharingSync = false
         meshIssue = nil
-        devices = []
+        setDevices([])
         bootstrap = nil
         localIP = ""
         deviceID = ""
@@ -243,42 +362,79 @@ final class DeskStore: ObservableObject {
         networkIssue = nil
         await mesh.stop()
         if let old, revoke {
-            Task { [name] in
+            Task {
                 let _: Device? = try? await Core.call("update", [
-                    "token": old.accessToken, "id": id,
-                    "name": name, "allow": false
+                    "token": old.accessToken, "id": id, "allow": false
                 ])
-                let _: Bool? = try? await Core.call("logout", ["token": old.refreshToken])
+                let _: Bool? = try? await Core.call("logout", ["token": old.refreshToken, "id": id])
             }
         }
         try Keychain.save(nil)
     }
 
-    // Foreground only. Skip overlapping operations, ignore late status replies,
-    // and enforce the local expiry independently from the next cloud response.
+    func revoked() async {
+        guard account != nil else { return }
+        generation += 1
+        operation?.cancel()
+        operation = nil
+        activity = "正在断开连接"
+        if let pair = pairing {
+            pairing = nil
+            peer = nil
+            Task { let _: PairingEnd? = try? await Core.call("destroy", pair.parameters) }
+        }
+        defer { activity = nil }
+        do {
+            try await signOut(revoke: false)
+            error = "本机已从账号中移除，请重新登录。"
+        } catch { self.error = error.localizedDescription }
+    }
+
+    private func heartbeat() async throws {
+        let token = try await accessToken()
+        let id = deviceID
+        do {
+            let _: Bool = try await Core.call("heartbeat", ["token": token, "id": id, "ip": localIP])
+        } catch let failure as DeskError where failure.status == 404 && failure.code == "NOT_FOUND" {
+            if account?.accessToken == token, deviceID == id { await revoked() }
+            return
+        }
+        guard account?.accessToken == token, pairing == nil else { return }
+        nextHeartbeat = Date().addingTimeInterval(120)
+        if needsSharingSync { try await update() }
+    }
+
+    // Skip overlapping operations and avoid polling the device list during a session.
     func poll() async {
+        var nextDeviceRefresh = Date.distantPast
         while !Task.isCancelled {
             do {
-                if let pair = pairing, activity == nil {
+                if let login = pendingLogin, activity == nil,
+                   Date().timeIntervalSince(login.issued) >= min(300, login.session.expiresIn) {
+                    cancelLogin()
+                    error = "登录已过期，请重新登录"
+                } else if let pair = pairing, activity == nil {
                     try await pollPairing(pair)
-                } else if pairing == nil, account != nil, activity == nil, Date() >= nextHeartbeat {
-                    nextHeartbeat = Date().addingTimeInterval(30)
-                    let token = try await accessToken()
-                    if bootstrap != nil {
-                        let _: Bool = try await Core.call("heartbeat", [
-                            "token": token, "id": deviceID, "ip": localIP
-                        ])
-                        if needsSharingSync, activity == nil, account?.accessToken == token, pairing == nil {
-                            try await update(name: name)
-                        }
+                } else if pairing == nil, account != nil, activity == nil {
+                    let due = Date() >= nextHeartbeat
+                    if due {
+                        nextHeartbeat = Date().addingTimeInterval(30)
+                        if bootstrap == nil { try await joinAccountNetwork() }
+                        try await heartbeat()
                     }
-                    if activity == nil, account?.accessToken == token { try await refresh() }
+                    // iOS sharing can start and end between two device heartbeats.
+                    if activity == nil, remote == nil, !controlled,
+                       due || (page == .devices && Date() >= nextDeviceRefresh &&
+                               devices.contains { $0.isIOS && $0.id != deviceID }) {
+                        nextDeviceRefresh = Date().addingTimeInterval(10)
+                        try await refresh()
+                    }
                 }
             } catch is CancellationError { if Task.isCancelled { return } }
             catch {
                 if account != nil || pairing != nil { networkIssue = error.localizedDescription }
             }
-            try? await Task.sleep(for: .seconds(pairing == nil ? 2 : 3))
+            try? await Task.sleep(nanoseconds: pairing == nil ? 2_000_000_000 : 3_000_000_000)
         }
     }
 
@@ -302,7 +458,7 @@ final class DeskStore: ObservableObject {
         guard !controlled, remote == nil, pairing == nil else { return }
         if sharing {
             stopHost()
-            if account != nil { try await update(name: name) }
+            if account != nil { try await update() }
         }
         let session: Pairing
         if let code {
@@ -421,7 +577,7 @@ final class DeskStore: ObservableObject {
                 lan = .empty
                 scanningLAN = false
             }
-            try? await Task.sleep(for: .seconds(1))
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
         }
     }
 
@@ -455,18 +611,70 @@ final class DeskStore: ObservableObject {
                           viewOnly: viewOnly, requiresApproval: true)
     }
 
-    func connect(_ device: Device, viewOnly: Bool = false) async throws {
+    func probe(_ device: Device) async throws {
         let target = directRoutes?.target(for: device)
-        guard let bootstrap, device.canControl(myID: deviceID, now: Date().timeIntervalSince1970, lan: target) else {
-            throw DeskError("设备暂不可控，请刷新列表")
+        guard let bootstrap, remote == nil, pairing == nil, !controlled, !device.isIOS, device.id != deviceID,
+              device.isOnline(at: Date().timeIntervalSince1970, lan: target) else {
+            throw DeskError("设备暂时无法测速")
+        }
+        probes[device.id] = nil
+        let secret = bootstrap.mesh.networkSecret
+        let result: SpeedProbe
+        if let direct = try await target?.probe(secret: secret) {
+            result = direct
+        } else {
+            try Task.checkCancellation()
+            guard let ip = device.virtualIp, Device.isMeshAddress(ip), ip != localIP else {
+                throw DeskError("局域网不可达，设备暂无可用的虚拟地址")
+            }
+            do {
+                let ports = try await mesh.forward(to: ip, probing: true)
+                result = try await Core.call("probe", [
+                    "port": ports.gateway, "secret": secret, "direct": ports.direct
+                ])
+            } catch {
+                await mesh.closeForwards()
+                throw error
+            }
+            await mesh.closeForwards()
+        }
+        try Task.checkCancellation()
+        probes[device.id] = result
+    }
+
+    #if os(macOS)
+    private func quickConnect(_ slot: Int) {
+        guard account != nil, activity == nil, pairing == nil, remote == nil else { return }
+        NSApp.unhide(nil)
+        NSApp.activate()
+        if let window = NSApp.mainWindow ?? NSApp.windows.first(where: { $0.canBecomeMain }) {
+            window.deminiaturize(nil)
+            window.makeKeyAndOrderFront(nil)
+        }
+        perform("正在连接设备 #\(slot + 1)") {
+            if !self.devices.indices.contains(slot) { try await self.refresh() }
+            guard self.devices.indices.contains(slot) else { throw DeskError("该位置还没有设备") }
+            let device = self.devices[slot]
+            guard device.id != self.deviceID else { throw DeskError("该位置是本机") }
+            try await self.connect(device)
+        }
+    }
+    #endif
+
+    func connect(_ device: Device, viewOnly: Bool = false) async throws {
+        if bootstrap == nil, account != nil, pairing == nil { try await joinAccountNetwork() }
+        let target = directRoutes?.target(for: device)
+        guard let bootstrap, device.canConnect(myID: deviceID, now: Date().timeIntervalSince1970, lan: target) else {
+            throw DeskError("设备暂不可连接，请确认对方已开启共享并刷新列表")
         }
         try prepareController()
         try await connect(ip: device.virtualIp, name: device.deviceName,
-                          secret: bootstrap.mesh.networkSecret, target: target, viewOnly: viewOnly)
+                          secret: bootstrap.mesh.networkSecret, target: target,
+                          viewOnly: device.isIOS || viewOnly, directOnly: device.isIOS)
     }
 
     private func connect(ip: String?, name title: String, secret: String, target: LANTarget?,
-                         viewOnly: Bool = false, requiresApproval: Bool = false) async throws {
+                         viewOnly: Bool = false, requiresApproval: Bool = false, directOnly: Bool = false) async throws {
         guard !controlled, remote == nil else { throw DeskError("当前设备不可连接") }
         try Task.checkCancellation()
         let hevc = VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC)
@@ -474,24 +682,39 @@ final class DeskStore: ObservableObject {
         try Task.checkCancellation()
         if let direct {
             let url = try direct.viewerURL(secret: secret, name: name, quality: quality, hevc: hevc, viewOnly: viewOnly)
-            remote = RemoteSession(name: title, url: url, requiresApproval: requiresApproval)
+            var session = RemoteSession(name: title, url: url, requiresApproval: requiresApproval)
+            #if os(iOS)
+            // Only a previously authorized account desktop may resume. Never reuse
+            // a one-time grant, a pairing credential or an unverified LAN address.
+            if !viewOnly, !requiresApproval, pairing == nil, account != nil,
+               let id = target?.deviceID, devices.contains(where: { $0.id == id && $0.os.lowercased() == "macos" }) {
+                let sessionID = session.id
+                session.refreshEndpoint = { [weak self] in
+                    guard let self, self.remote?.id == sessionID, self.pairing == nil,
+                          let device = self.devices.first(where: { $0.id == id }),
+                          let routes = self.directRoutes, let secret = self.bootstrap?.mesh.networkSecret,
+                          let plan = try await routes.target(for: device).prepare(secret: secret, quality: self.quality),
+                          self.remote?.id == sessionID, !Task.isCancelled else { return nil }
+                    return try plan.viewerURL(secret: secret, name: self.name, quality: self.quality, hevc: hevc)
+                }
+            }
+            #endif
+            remote = session
             return
         }
         guard let ip, Device.isMeshAddress(ip), ip != localIP else {
             throw DeskError("局域网直连不可用，请确认对方已开启共享并处于同一网络")
         }
         do {
-            var ports = try await mesh.forward(to: ip)
-            if pairing?.screenShare == true && !ports.direct {
-                throw DeskError("无法建立 P2P 直连，屏幕共享不使用中继")
-            }
+            let requireDirect = directOnly || pairing?.screenShare == true
+            var ports = try await mesh.forward(to: ip, requireDirect: requireDirect)
             let mode: Quality = quality == .lan ? .auto : quality
             let plan: StreamPlan = try await Core.call("prepare", [
                 "port": ports.gateway, "secret": secret, "quality": mode.rawValue, "direct": ports.direct
             ])
             try Task.checkCancellation()
             if plan.streamPort != 48191 {
-                ports = try await mesh.forward(to: ip, streamPort: plan.streamPort)
+                ports = try await mesh.forward(to: ip, streamPort: plan.streamPort, requireDirect: requireDirect)
             }
             try Task.checkCancellation()
             let url = try plan.viewerURL(localPort: ports.stream, secret: secret, name: name,
@@ -560,7 +783,7 @@ final class DeskStore: ObservableObject {
             try await startHost(bootstrap?.mesh)
         } else { stopHost() }
         guard account != nil else { return }
-        do { try await update(name: name) }
+        do { try await update() }
         catch let error as DeskError where error.code == "NETWORK_ERROR" && sharing && host.lanReady {
             needsSharingSync = true
             networkIssue = "局域网共享已开启，网络恢复后将重试同步共享状态"
@@ -572,7 +795,7 @@ final class DeskStore: ObservableObject {
         if pairing != nil { return endPairing() }
         stopHost()
         guard account != nil else { return }
-        perform("正在关闭共享") { try await self.update(name: self.name) }
+        perform("正在关闭共享") { try await self.update() }
     }
     #endif
 }
