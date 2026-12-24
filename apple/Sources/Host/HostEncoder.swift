@@ -79,15 +79,34 @@ struct HostEncodedFrame {
     }
 }
 
-@MainActor
+// Each owner confines its session to one executor: the Mac video queue or
+// the broadcast actor. VideoToolbox invokes the output handler in decode order.
 final class HostEncoder {
+    struct DroppedFrame: Error {}
+
+    struct Failure: LocalizedError {
+        let operation: String
+        let status: OSStatus
+        var errorDescription: String? { "\(operation)（\(status)）" }
+
+        var canRecreateSession: Bool {
+            switch status {
+            case kVTInvalidSessionErr, kVTVideoEncoderMalfunctionErr,
+                 kVTSessionMalfunctionErr, kVTVideoEncoderNotAvailableNowErr:
+                return true
+            default: return false
+            }
+        }
+    }
+
     private let session: VTCompressionSession
+    let id = UUID()
     let width: Int
     let height: Int
     let hevc: Bool
     var family: String { hevc ? "HEVC" : "H.264" }
 
-    init(width: Int, height: Int, fps: Int, bitrate: Int, hevc: Bool) throws {
+    init(width: Int, height: Int, fps: Int, bitrate: Int, hevc: Bool, prioritizeSpeed: Bool = false) throws {
         var created: VTCompressionSession?
         let codec = hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264
         let status = VTCompressionSessionCreate(
@@ -95,7 +114,7 @@ final class HostEncoder {
             encoderSpecification: nil, imageBufferAttributes: nil, compressedDataAllocator: nil,
             outputCallback: nil, refcon: nil, compressionSessionOut: &created
         )
-        guard status == noErr, let created else { throw HostError("无法创建视频编码器（\(status)）") }
+        guard status == noErr, let created else { throw Failure(operation: "无法创建视频编码器", status: status) }
         session = created
         self.width = width
         self.height = height
@@ -108,16 +127,30 @@ final class HostEncoder {
             kVTCompressionPropertyKey_ExpectedFrameRate: fps,
             kVTCompressionPropertyKey_MaxKeyFrameInterval: fps * 2
         ]
-        guard VTSessionSetProperties(created, propertyDictionary: settings as CFDictionary) == noErr,
-              VTCompressionSessionPrepareToEncodeFrames(created) == noErr else {
-            throw HostError("无法初始化视频编码参数")
+        let configured = VTSessionSetProperties(created, propertyDictionary: settings as CFDictionary)
+        guard configured == noErr else { throw Failure(operation: "无法初始化视频编码参数", status: configured) }
+        if prioritizeSpeed {
+            // Optional on some hardware encoders. Do not fail an otherwise valid session.
+            VTSessionSetProperty(created, key: kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
+                                 value: kCFBooleanTrue)
         }
+        let ready = VTCompressionSessionPrepareToEncodeFrames(created)
+        guard ready == noErr else { throw Failure(operation: "无法准备视频编码器", status: ready) }
     }
 
     deinit { VTCompressionSessionInvalidate(session) }
 
+    func invalidate() { VTCompressionSessionInvalidate(session) }
+
     func setBitrate(_ kbps: Int) {
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: (kbps * 1000) as NSNumber)
+    }
+
+    nonisolated static func output(status: OSStatus, flags: VTEncodeInfoFlags, sample: CMSampleBuffer?,
+                                   timestamp: UInt64) throws -> HostEncodedFrame {
+        if status == noErr, flags.contains(.frameDropped) { throw DroppedFrame() }
+        guard status == noErr, let sample else { throw Failure(operation: "视频编码失败", status: status) }
+        return try HostEncodedFrame(sample: sample, timestamp: timestamp)
     }
 
     func encode(_ image: CVPixelBuffer, timestamp: UInt64, force: Bool,
@@ -127,12 +160,9 @@ final class HostEncoder {
             session, imageBuffer: image,
             presentationTimeStamp: CMTime(value: Int64(timestamp), timescale: 1_000_000),
             duration: .invalid, frameProperties: properties, infoFlagsOut: nil
-        ) { status, _, sample in
-            guard status == noErr, let sample else {
-                return completion(.failure(HostError("视频编码失败（\(status)）")))
-            }
-            completion(Result { try HostEncodedFrame(sample: sample, timestamp: timestamp) })
+        ) { status, flags, sample in
+            completion(Result { try Self.output(status: status, flags: flags, sample: sample, timestamp: timestamp) })
         }
-        if result != noErr { completion(.failure(HostError("无法提交视频帧（\(result)）"))) }
+        if result != noErr { completion(.failure(Failure(operation: "无法提交视频帧", status: result))) }
     }
 }

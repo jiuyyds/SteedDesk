@@ -4,7 +4,7 @@ import UniformTypeIdentifiers
 #if os(macOS)
 import AppKit
 #else
-import Foundation
+import UIKit
 #endif
 
 /// Common /clipboard protocol for both desktop roles and the manual iOS viewer.
@@ -207,6 +207,21 @@ final class ClipboardChannel {
         switch item {
         case .text(let text): return board.setString(text, forType: .string)
         case .png(let png): return board.setData(png, forType: .png)
+        }
+    }
+    #else
+    // iOS pasteboard access is initiated only by the Send and Copy buttons.
+    func publish(from board: UIPasteboard) -> Bool {
+        guard active else { return false }
+        if let text = board.string, !text.isEmpty { return publish(.text(text)) }
+        if let image = board.image?.pngData() { return publish(.png(image)) }
+        return false
+    }
+
+    static func write(_ item: Item, to board: UIPasteboard) {
+        switch item {
+        case .text(let text): board.string = text
+        case .png(let png): board.setData(png, forPasteboardType: UTType.png.identifier)
         }
     }
     #endif

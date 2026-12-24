@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 
 enum HostInputPacket: Equatable {
     case move(CGPoint)
@@ -107,7 +108,93 @@ struct HostKeyboard {
 }
 
 @MainActor
+struct HostFocusQuery {
+    private var point: CGPoint?
+    private var pending: Task<Void, Never>?
+
+    mutating func button(_ button: CGMouseButton, down: Bool, at point: CGPoint) {
+        cancel()
+        if button == .left && !down { self.point = point }
+    }
+
+    mutating func cancel() {
+        point = nil
+        pending?.cancel()
+        pending = nil
+    }
+
+    mutating func request(id: UInt32, read: @escaping (CGPoint) async -> Bool?,
+                          reply: @escaping ([String: Any]) -> Void) {
+        guard let point else { return }
+        self.point = nil
+        pending = Task {
+            // Give the target application time to process the posted click.
+            do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+            guard var editable = await read(point), !Task.isCancelled else { return }
+            // Some editors activate the window before moving focus into the field.
+            if !editable {
+                do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
+                guard let updated = await read(point), !Task.isCancelled else { return }
+                editable = updated
+            }
+            reply(["type": "text_focus", "id": id, "editable": editable])
+        }
+    }
+}
+
+// AX queries can wait for another application. Serialize them away from capture and input.
+actor HostTextFocus {
+    static func isEditable(role: String?, subrole: String?, enabled: Bool?, writable: Bool,
+                           frame: CGRect?, at point: CGPoint) -> Bool {
+        guard enabled != false, frame?.contains(point) != false else { return false }
+        switch role {
+        case kAXTextFieldRole: return writable || subrole == kAXSecureTextFieldSubrole
+        case kAXTextAreaRole, kAXComboBoxRole: return writable
+        default: return false
+        }
+    }
+
+    func read(pid: pid_t, at point: CGPoint) -> Bool? {
+        guard !Task.isCancelled, CGPreflightPostEventAccess(), AXIsProcessTrusted() else { return nil }
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.12)
+        var raw: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &raw) == .success,
+              let raw, CFGetTypeID(raw) == AXUIElementGetTypeID() else { return false }
+        let element = raw as! AXUIElement
+        AXUIElementSetMessagingTimeout(element, 0.12)
+        func attribute(_ name: String) -> CFTypeRef? {
+            var value: CFTypeRef?
+            guard !Task.isCancelled,
+                  AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success else { return nil }
+            return value
+        }
+        // Check mutability without reading the value or any selected text.
+        func writable(_ name: String) -> Bool {
+            var result: DarwinBoolean = false
+            return !Task.isCancelled && AXUIElementIsAttributeSettable(element, name as CFString, &result) == .success
+                && result.boolValue
+        }
+        func frame() -> CGRect? {
+            guard let origin = attribute(kAXPositionAttribute), CFGetTypeID(origin) == AXValueGetTypeID(),
+                  let size = attribute(kAXSizeAttribute), CFGetTypeID(size) == AXValueGetTypeID() else { return nil }
+            var rect = CGRect.zero
+            guard AXValueGetValue(origin as! AXValue, .cgPoint, &rect.origin),
+                  AXValueGetValue(size as! AXValue, .cgSize, &rect.size) else { return nil }
+            return rect
+        }
+        return Self.isEditable(role: attribute(kAXRoleAttribute) as? String,
+                               subrole: attribute(kAXSubroleAttribute) as? String,
+                               enabled: attribute(kAXEnabledAttribute) as? Bool,
+                               writable: writable(kAXSelectedTextAttribute) || writable(kAXValueAttribute)
+                                   || attribute(kAXEditableAncestorAttribute) != nil,
+                               frame: frame(), at: point)
+    }
+}
+
+@MainActor
 final class HostInput {
+    var focus = HostFocusQuery()
     private let source = CGEventSource(stateID: .privateState)
     private var keyboard = HostKeyboard()
     private var buttons = Set<CGMouseButton>()
@@ -175,6 +262,7 @@ final class HostInput {
         }
         buttons.removeAll()
         lastClick = nil
+        focus.cancel()
     }
 
     private func move(_ point: CGPoint) {
@@ -198,6 +286,7 @@ final class HostInput {
             }
             lastClick = (now, button, point, count)
         } else if buttons.remove(button) == nil { return }
+        focus.button(button, down: down, at: point)
         let type: CGEventType
         switch button {
         case .left: type = down ? .leftMouseDown : .leftMouseUp

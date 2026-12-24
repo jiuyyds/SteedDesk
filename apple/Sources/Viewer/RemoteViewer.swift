@@ -1,5 +1,15 @@
-import AVFoundation
 import SwiftUI
+
+extension View {
+    @ViewBuilder
+    func onValueChange<Value: Equatable>(of value: Value, perform action: @escaping (Value) -> Void) -> some View {
+        if #available(iOS 17, macOS 14, *) {
+            onChange(of: value) { _, newValue in action(newValue) }
+        } else {
+            onChange(of: value, perform: action)
+        }
+    }
+}
 
 @MainActor
 struct RemoteViewer: View {
@@ -7,17 +17,22 @@ struct RemoteViewer: View {
     private let requiresApproval: Bool
     private let onDisconnect: () -> Void
     @StateObject private var session: ViewerSession
-    @State private var keyboard = false
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var sizeClass
+    @State private var mouse = false
+    @State private var fitRequest = 0
+    #endif
     @State private var terminal = false
     @State private var stats = false
     @State private var showHelp = false
     @Environment(\.scenePhase) private var scenePhase
 
-    init(url: URL, targetName: String, requiresApproval: Bool = false, onDisconnect: @escaping () -> Void) {
+    init(url: URL, targetName: String, requiresApproval: Bool = false,
+         refreshEndpoint: ViewerSession.RefreshEndpoint? = nil, onDisconnect: @escaping () -> Void) {
         self.targetName = targetName
         self.requiresApproval = requiresApproval
         self.onDisconnect = onDisconnect
-        _session = StateObject(wrappedValue: ViewerSession(url: url))
+        _session = StateObject(wrappedValue: ViewerSession(url: url, refreshEndpoint: refreshEndpoint))
     }
 
     var body: some View {
@@ -25,7 +40,7 @@ struct RemoteViewer: View {
             toolbar
             ZStack {
                 #if os(iOS)
-                ViewerSurface(session: session, keyboard: $keyboard)
+                ViewerSurface(session: session, mouse: mouse, fitRequest: fitRequest)
                 #else
                 ViewerSurface(session: session)
                 #endif
@@ -36,7 +51,7 @@ struct RemoteViewer: View {
                         if requiresApproval {
                             Button("返回重新申请", action: onDisconnect).buttonStyle(.borderedProminent)
                         } else {
-                            Button("重新连接") { session.connect() }.buttonStyle(.borderedProminent)
+                            Button("重新连接") { session.reconnect() }.buttonStyle(.borderedProminent)
                         }
                     }
                     .padding()
@@ -44,10 +59,7 @@ struct RemoteViewer: View {
                     ProgressView(session.connected ? "正在等待画面…" : "正在连接…")
                 }
                 if stats && session.connected {
-                    Text("\(Int(session.videoSize.width)) × \(Int(session.videoSize.height))  ·  \(session.fps) fps  ·  \(session.kbps) kbps  ·  \(latency)\n\(session.codec)  ·  \(session.encoder)")
-                        .font(.caption.monospacedDigit())
-                        .padding(8)
-                        .background(.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 8))
+                    streamStats
                         .padding(10)
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                         .allowsHitTesting(false)
@@ -62,7 +74,7 @@ struct RemoteViewer: View {
                         .frame(maxHeight: .infinity, alignment: .bottom)
                         .allowsHitTesting(false)
                         .task(id: notice) {
-                            do { try await Task.sleep(for: .seconds(3)) } catch { return }
+                            do { try await Task.sleep(nanoseconds: 3_000_000_000) } catch { return }
                             session.notice = nil
                         }
                 }
@@ -72,22 +84,34 @@ struct RemoteViewer: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+        #if os(iOS)
+        .ignoresSafeArea(.keyboard, edges: .bottom)
+        #endif
         .background(Color.black.ignoresSafeArea())
         .foregroundStyle(.white)
         .preferredColorScheme(.dark)
         .onAppear { session.connect() }
         .onDisappear { session.stop() }
-        .onChange(of: scenePhase) { _, phase in
+        .onValueChange(of: scenePhase) { phase in
             if phase != .active { session.releaseInput() }
             #if os(iOS)
             if phase == .background { session.stop("切换到后台后，远程连接已关闭") }
             #endif
         }
-        .onChange(of: session.connected) {
-            if !session.connected { terminal = false; keyboard = false }
+        .onValueChange(of: session.canControl) { canControl in
+            if !canControl {
+                terminal = false
+                #if os(iOS)
+                mouse = false
+                #endif
+            }
         }
-        .onReceive(NotificationCenter.default.publisher(for: AVSampleBufferVideoRenderer.didFailToDecodeNotification,
-                                                        object: session.layer.sampleBufferRenderer)) { _ in
+        #if os(iOS)
+        .onValueChange(of: session.keyboardVisible) { visible in
+            if visible { mouse = false }
+        }
+        #endif
+        .onReceive(session.decodeFailures) { _ in
             session.recover(decodeError: true)
         }
         .onReceive(session.clipboard.$notice.compactMap { $0 }) { session.notice = $0 }
@@ -100,8 +124,36 @@ struct RemoteViewer: View {
         .alert("触控操作", isPresented: $showHelp) {
             Button("知道了", role: .cancel) {}
         } message: {
-            Text("轻点为左键，长按或双指轻点为右键。单指拖动可拖拽，双指滑动可滚动。双指捏合缩放，放大后双指滑动可平移画面。中文等文字请通过剪贴板发送。")
+            Text("轻点画面可单击，连点两次为双击，长按或双指轻点为右击。拖动可平移画面，双指捏合可缩放。\n\n打开模拟鼠标，点亮「移动指针」后，在画面任意位置单指滑动可移动指针，点击在指针处生效。双指拖动可平移画面。再点「移动指针」恢复直接定位。\n\n按住左键滑动可拖拽。点「长按」可按住左键，两键同时高亮。再点「长按」或「左键」即可松开。滑动滚轮或点箭头可滚动。\n\n点击输入框后若未弹出键盘，请点工具栏的键盘按钮。")
         }
+    }
+
+    private var streamStats: some View {
+        let size = session.videoSize
+        let resolution = size == .zero ? "" : "\(Int(size.width)) × \(Int(size.height))"
+        let format = [resolution, session.codec, session.encoder].filter { !$0.isEmpty }.joined(separator: "  ·  ")
+        // Older hosts may omit telemetry entirely. A known idle stream can still report zero.
+        let hasReport = session.hostFPS != nil || session.targetKbps != nil || session.kbps > 0
+        let sent = hasReport ? session.kbps : nil
+        func rate(_ value: Int?, _ unit: String) -> String {
+            value.map { "\($0) \(unit)" } ?? "—"
+        }
+        return VStack(alignment: .leading, spacing: 3) {
+            if !format.isEmpty { Text(format).fontWeight(.semibold) }
+            Text("主机发送  \(rate(session.hostFPS, "fps"))  ·  \(rate(sent, "kbps"))")
+            Text("本机接收  \(rate(session.incomingFPS, "fps"))  ·  \(rate(session.incomingKbps, "kbps"))")
+            Text("提交显示  \(rate(session.fps, "fps"))")
+            if session.encodePeakMS != nil || session.videoAckPeakMS != nil {
+                Text("峰值  编码 \(rate(session.encodePeakMS, "ms"))  ·  编码至确认 \(rate(session.videoAckPeakMS, "ms"))")
+            }
+            Text("目标码率  \(rate(session.targetKbps, "kbps"))  ·  心跳 \(latency)")
+                .foregroundStyle(.white.opacity(0.8))
+        }
+        .font(.caption.monospacedDigit())
+        .lineLimit(1)
+        .minimumScaleFactor(0.75)
+        .padding(8)
+        .background(.black.opacity(0.76), in: RoundedRectangle(cornerRadius: 8))
     }
 
     private var latency: String {
@@ -141,15 +193,22 @@ struct RemoteViewer: View {
             Group {
                 if !session.viewOnly {
                     #if os(iOS)
-                    Button { keyboard.toggle() } label: {
-                        icon(keyboard ? "收起键盘" : "显示键盘", keyboard ? "keyboard.chevron.compact.down" : "keyboard")
-                    }
-                    #endif
-                    Menu {
-                        shortcuts
+                    Button {
+                        session.setKeyboard(false)
+                        mouse.toggle()
                     } label: {
-                        icon("快捷键", "command")
+                        icon(mouse ? "收起模拟鼠标" : "显示模拟鼠标", mouse ? "computermouse.fill" : "computermouse")
+                            .foregroundStyle(mouse ? Color.accentColor : .white)
                     }
+                    .disabled(session.videoSize == .zero)
+                    Button { session.setKeyboard(!session.keyboardVisible) } label: {
+                        icon(session.keyboardVisible ? "收起键盘" : "显示键盘",
+                             session.keyboardVisible ? "keyboard.chevron.compact.down" : "keyboard")
+                    }
+                    if sizeClass != .compact { shortcutMenu }
+                    #else
+                    shortcutMenu
+                    #endif
                 }
                 Menu {
                     settings
@@ -157,8 +216,16 @@ struct RemoteViewer: View {
                     icon("串流设置", "slider.horizontal.3")
                 }
                 Menu {
+                    #if os(iOS)
+                    if !session.viewOnly && sizeClass == .compact {
+                        Menu { shortcuts } label: { Label("快捷键", systemImage: "command") }
+                    }
+                    Button { fitRequest &+= 1 } label: {
+                        Label("画面适应屏幕", systemImage: "arrow.down.right.and.arrow.up.left")
+                    }
+                    #endif
                     Button {
-                        keyboard = false
+                        session.setKeyboard(false)
                         session.captureText()
                     } label: { Label("识别画面文字", systemImage: "text.viewfinder") }
                     .disabled(session.videoSize == .zero || session.captureID != nil)
@@ -169,7 +236,7 @@ struct RemoteViewer: View {
                     #endif
                     if session.features.terminal {
                         Button {
-                            keyboard = false
+                            session.setKeyboard(false)
                             session.releaseInput()
                             terminal = true
                         } label: { Label("远程终端", systemImage: "terminal") }
@@ -202,6 +269,10 @@ struct RemoteViewer: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 4)
         .background(Color(white: 0.1))
+    }
+
+    private var shortcutMenu: some View {
+        Menu { shortcuts } label: { icon("快捷键", "command") }
     }
 
     private func icon(_ label: String, _ system: String) -> some View {

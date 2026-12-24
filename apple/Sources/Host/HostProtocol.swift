@@ -13,29 +13,40 @@ struct HostOptions: Equatable {
     var fps = 60
     var bitrate = 10_000
     var automatic = true
+    private var locked: Bool
+    var resolutionLocked: Bool { locked || !automatic }
     var hevc = false
     let windowsController: Bool
     let viewOnly: Bool
+    let directLAN: Bool
+    let videoAck: Bool
+    let localCursor: Bool
 
-    init(_ query: [String: String], userAgent: String = "", forceViewOnly: Bool = false) {
+    init(_ query: [String: String], userAgent: String = "", forceViewOnly: Bool = false, directLAN: Bool = false) {
         // Older Windows viewers connect from WebView2 without controller_os.
         windowsController = query["controller_os"].map { $0.lowercased() == "windows" }
             ?? userAgent.localizedCaseInsensitiveContains("Windows NT")
         viewOnly = forceViewOnly || ["1", "true"].contains(query["view_only"]?.lowercased())
+        self.directLAN = directLAN && !forceViewOnly
+        videoAck = directLAN && !viewOnly && query["video_ack"] == "1"
+        localCursor = directLAN && !viewOnly && query["local_cursor"] == "1"
         if let value = query["width"].flatMap(UInt32.init) { width = Int(value) }
         if let value = query["height"].flatMap(UInt32.init) { height = Int(value) }
         if let value = query["fps"].flatMap(UInt32.init) { fps = Int(value) }
         if let value = query["bitrate"].flatMap(UInt32.init) { bitrate = Int(value) }
         automatic = !["0", "false"].contains(query["abr"]?.lowercased())
+        // Older viewers only signal a fixed resolution by sending both dimensions.
+        locked = query["res_locked"].map { ["1", "true"].contains($0.lowercased()) }
+            ?? (width > 0 && height > 0)
         hevc = query["codecs"]?.lowercased().split(separator: ",").contains {
             $0.trimmingCharacters(in: .whitespaces) == "hevc"
         } == true
         clamp()
     }
 
-    // WebView2 already draws the local pointer in absolute control mode.
+    // Only hide the captured cursor when the controller can draw and move its own.
     func showsCursor(inputAllowed: Bool, pointerLocked: Bool) -> Bool {
-        !windowsController || viewOnly || !inputAllowed || pointerLocked
+        !(windowsController || localCursor) || viewOnly || !inputAllowed || pointerLocked
     }
 
     mutating func update(_ command: HostCommand) {
@@ -44,6 +55,8 @@ struct HostOptions: Equatable {
         if let value = command.fps { fps = Int(value) }
         if let value = command.bitrate_kbps { bitrate = Int(value) }
         if let value = command.auto_abr { automatic = value }
+        if let value = command.user_res_locked { locked = value }
+        else if command.max_width != nil || command.max_height != nil { locked = width > 0 && height > 0 }
         clamp()
     }
 
@@ -56,10 +69,15 @@ struct HostOptions: Equatable {
         if highBandwidth {
             return congested ? max(8_000, current * 85 / 100) : min(65_000, current * 118 / 100 + 500)
         }
-        return congested ? max(400, current * 72 / 100) : min(max(bitrate, 16_000), current * 112 / 100 + 150)
+        return congested ? max(400, current * 80 / 100) : min(max(bitrate, 16_000), current * 115 / 100 + 250)
     }
 
     private mutating func clamp() {
+        // Avoid a native Retina keyframe burst before we have any delivery measurements.
+        // Leave the resolution unlocked so sustained throughput can earn native size.
+        if directLAN, highBandwidth, !resolutionLocked, width == 0, height == 0 {
+            (width, height) = (1920, 1080)
+        }
         if width > 0 { width = min(7680, max(640, width)) }
         if height > 0 { height = min(4320, max(360, height)) }
         fps = min(120, max(10, fps))
@@ -80,15 +98,19 @@ struct HostOptions: Equatable {
 
 struct HostCommand: Decodable {
     let type: String
+    let id: UInt32?
     let ts_ms: UInt64?
+    let ts_us: UInt64?
     let decode_queue: UInt32?
     let max_width, max_height, fps, bitrate_kbps: UInt32?
     let auto_abr: Bool?
+    let user_res_locked: Bool?
     private(set) var pointer_locked: Bool?
 
     // A quality update can also carry cursor state. Keep only the video options for viewers.
     static func decode(_ data: Data, viewOnly: Bool) -> HostCommand? {
         guard var command = try? JSONDecoder().decode(Self.self, from: data) else { return nil }
+        if command.type == "query_text_focus" || command.type == "query_pointer_position", command.id == nil { return nil }
         if viewOnly {
             switch command.type {
             case "pong", "client_stats", "config", "request_keyframe", "fallback_h264":
@@ -120,8 +142,10 @@ struct HostRequest {
             for item in target[1].split(separator: "&") {
                 let pair = item.split(separator: "=", maxSplits: 1)
                 if pair.count == 2 {
+                    let name = String(pair[0])
+                    if path == "/control", values[name] != nil { throw invalid }
                     let encoded = pair[1].replacingOccurrences(of: "+", with: " ")
-                    values[String(pair[0])] = encoded.removingPercentEncoding
+                    values[name] = encoded.removingPercentEncoding
                 }
             }
         }
@@ -145,7 +169,7 @@ struct HostRequest {
     }
 
     var upgrade: Data? {
-        guard method == "GET", ["/stream", "/clipboard"].contains(path), bodyLength == 0,
+        guard method == "GET", ["/stream", "/control", "/clipboard"].contains(path), bodyLength == 0,
               headers["upgrade"]?.lowercased() == "websocket",
               headers["connection"]?.lowercased().split(separator: ",").contains(where: {
                   $0.trimmingCharacters(in: .whitespaces) == "upgrade"
@@ -216,12 +240,17 @@ struct HostWebSocket {
         return nil
     }
 
+    static func headerSize(_ count: Int) -> Int {
+        count < 126 ? 2 : (count <= 65535 ? 4 : 10)
+    }
+
     static func encode(opcode: UInt8, payload: Data) -> Data {
-        var frame = Data(capacity: payload.count + 10)
+        let header = headerSize(payload.count)
+        var frame = Data(capacity: payload.count + header)
         frame.append(0x80 | opcode)
-        if payload.count < 126 {
+        if header == 2 {
             frame.append(UInt8(payload.count))
-        } else if payload.count <= 65535 {
+        } else if header == 4 {
             frame.append(126)
             withUnsafeBytes(of: UInt16(payload.count).bigEndian) { frame.append(contentsOf: $0) }
         } else {

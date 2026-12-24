@@ -10,14 +10,170 @@ struct HostTests {
         permissionStatus()
         restartPrompts()
         try framing()
+        inputQueries()
+        editableFocus()
+        try await focusResponses()
         try inputAndOptions()
+        try adaptiveQuality()
         textInput()
         try cursorVisibility()
         clipboardShortcuts()
+        try encoderDrops()
+        try await captureBackpressure()
+        try await receiverBackpressure()
         try await encode(hevc: false)
         try await encode(hevc: true)
+        try await accountScreenShare()
+        try await splitControl()
+        try await macLANAddressChanges()
         try await network()
         print("macOS host tests passed")
+    }
+
+    @MainActor static func splitControl() async throws {
+        let server = try HostServer(address: "127.0.0.1", secret: "account", hostname: "Mac")
+        let local = "192.0.2.20"
+        let listener = try await lanListener(server, .stream, local: local)
+        let other = try await lanListener(server, .stream, source: "192.168.1.56", local: local)
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel(); listener.cancel(); other.cancel(); server.stop() }
+        func configure(_ addresses: [String]) {
+            server.configureLAN(deviceID: "mac", addresses: addresses, pairingTag: nil,
+                                discoverable: false, hostname: "Mac")
+        }
+        configure([local])
+        var disconnects = 0
+        var inputs = [Data]()
+        var commands = [String]()
+        server.onConnect = { [weak server] _, _ in server?.sendJSON(["type": "hello"]) }
+        server.onDisconnect = { disconnects += 1 }
+        server.onInput = { inputs.append($0) }
+        server.onCommand = { commands.append($0.type) }
+        func socket(_ path: String, fromOther: Bool = false) -> URLSessionWebSocketTask {
+            let port = (fromOther ? other : listener).port!.rawValue
+            let task = session.webSocketTask(with: URL(string: "ws://127.0.0.1:\(port)/\(path)")!)
+            task.resume()
+            return task
+        }
+        func read(_ task: URLSessionWebSocketTask, _ type: String) async throws -> String? {
+            guard case .string(let text) = try await task.receive(),
+                  let json = try JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any],
+                  json["type"] as? String == type else { preconditionFailure("Expected \(type)") }
+            return json["control_token"] as? String
+        }
+        func expectClosed(_ task: URLSessionWebSocketTask) async {
+            do {
+                _ = try await task.receive()
+                preconditionFailure("Unexpected access to the control channel")
+            } catch {}
+        }
+        let path = "stream?secret=account&split_control=1"
+        for legacy in ["stream?secret=account", path + "&view_only=1"] {
+            let token = try await read(socket(legacy), "hello")
+            precondition(token == nil)
+            server.disconnect()
+        }
+        let video = socket(path)
+        guard let token = try await read(video, "hello"), UUID(uuidString: token) != nil else {
+            preconditionFailure("An opted-in controller did not get a session token")
+        }
+        server.sendJSON(["type": "ping"])
+        _ = try await read(video, "ping")
+        let bind = "control?secret=account&control_token=" + token
+        await expectClosed(socket("control?secret=account"))
+        await expectClosed(socket("control?secret=wrong&control_token=" + token))
+        await expectClosed(socket(bind, fromOther: true))
+        let control = socket(bind)
+        _ = try await read(control, "control_ready")
+        await expectClosed(socket(bind))
+
+        configure([])
+        configure([local])
+        try await video.send(.data(Data([0x16, 65])))
+        try await video.send(.string(#"{"type":"request_keyframe"}"#))
+        let key = Data([0x13, 65, 0, 1, 0])
+        try await control.send(.data(key))
+        try await control.send(.string(#"{"type":"query_pointer_position","id":1}"#))
+        let frame = Data(repeating: 0xaa, count: 256 * 1024)
+        server.sendJSON(["type": "hello"])
+        server.sendVideo(frame) {}
+        server.sendJSON(["type": "error"])
+        server.sendJSON(["type": "ping"])
+        server.sendJSON(["type": "telemetry"])
+        _ = try await read(control, "ping")
+        _ = try await read(control, "telemetry")
+        let repeated = try await read(video, "hello")
+        precondition(repeated == token)
+        guard case .data(let bytes) = try await video.receive(), bytes == frame else {
+            preconditionFailure("Video was reordered or corrupted")
+        }
+        _ = try await read(video, "error")
+        for _ in 0..<100 where commands.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        precondition(inputs == [key] && commands == ["query_pointer_position"])
+        control.cancel(with: .normalClosure, reason: nil)
+        await expectClosed(video)
+        precondition(disconnects == 3, "Control loss must release the session exactly once")
+
+        let next = socket(path)
+        guard let fresh = try await read(next, "hello"), token != fresh else {
+            preconditionFailure("A later session reused the previous control token")
+        }
+        await expectClosed(socket(bind))
+        let rebound = socket("control?secret=account&control_token=" + fresh)
+        _ = try await read(rebound, "control_ready")
+        server.disconnect()
+        await expectClosed(rebound)
+        precondition(disconnects == 4)
+    }
+
+    @MainActor static func macLANAddressChanges() async throws {
+        let server = try HostServer(address: "127.0.0.1", secret: "account", hostname: "Mac")
+        let local = "192.0.2.20" // Test route only. Never bind a physical interface.
+        let listener = try await lanListener(server, .stream, local: local)
+        let client = URLSession(configuration: .ephemeral)
+        defer { client.invalidateAndCancel(); listener.cancel(); server.stop() }
+        server.onConnect = { [weak server] _, _ in server?.sendJSON(["type": "hello"]) }
+        func configure(_ addresses: [String], tag: String? = nil) {
+            server.configureLAN(deviceID: "host", addresses: addresses, pairingTag: tag,
+                                discoverable: true, hostname: "Mac")
+        }
+        func connect(_ secret: String) async throws {
+            let url = URL(string: "ws://127.0.0.1:\(listener.port!.rawValue)/stream?secret=\(secret)")!
+            let viewer = client.webSocketTask(with: url)
+            viewer.resume()
+            _ = try await viewer.receive()
+            precondition(server.streamIsLAN)
+        }
+
+        configure([local])
+        try await connect("account")
+        configure([])
+        precondition(server.streamIsLAN, "A single missing interface snapshot ended an authenticated stream")
+        configure([local])
+        try await Task.sleep(for: .milliseconds(2200))
+        precondition(server.streamIsLAN, "Restoring the address did not cancel the pending disconnect")
+        configure([])
+        try await Task.sleep(for: .seconds(1))
+        configure([])
+        try await Task.sleep(for: .milliseconds(1200))
+        precondition(!server.streamIsLAN, "Further empty snapshots must not extend the grace period")
+
+        configure([local], tag: "pair")
+        try await connect("account")
+        configure([], tag: "pair")
+        precondition(!server.streamIsLAN, "A temporary pairing must not inherit the account grace period")
+        let grant = try await approval(server) { path, body in
+            let reply = try server.lan.request(path: path, body: body, source: "192.168.1.55")
+            return try JSONSerialization.jsonObject(with: Data(reply.body.utf8)) as! [String: Any]
+        }
+        try await connect(grant)
+        configure([])
+        precondition(!server.streamIsLAN, "A one-time LAN grant must end immediately on address loss")
+        configure([local])
+        try await connect("account")
+        configure([])
+        server.stop()
+        precondition(!server.streamIsLAN, "Stopping sharing must bypass the grace period")
     }
 
     @MainActor static func permissionStatus() {
@@ -108,7 +264,70 @@ struct HostTests {
         precondition(HostPermission.input.settingsURL.query == "Privacy_Accessibility")
     }
 
+    static func inputQueries() {
+        for type in ["query_text_focus", "query_pointer_position"] {
+            let request = Data(#"{"type":"\#(type)","id":4294967295}"#.utf8)
+            precondition(HostCommand.decode(request, viewOnly: true) == nil)
+            precondition(HostCommand.decode(request, viewOnly: false)?.id == UInt32.max)
+            for invalid in [#"{"type":"\#(type)"}"#, #"{"type":"\#(type)","id":-1}"#,
+                            #"{"type":"\#(type)","id":4294967296}"#] {
+                precondition(HostCommand.decode(Data(invalid.utf8), viewOnly: false) == nil,
+                             "An input query needs a valid UInt32 ID")
+            }
+        }
+    }
+
+    static func editableFocus() {
+        func accepts(_ role: String, _ subrole: String? = nil, writable: Bool = true,
+                     enabled: Bool = true, point: CGPoint = CGPoint(x: 55, y: 40)) -> Bool {
+            HostTextFocus.isEditable(role: role, subrole: subrole, enabled: enabled, writable: writable,
+                                     frame: CGRect(x: 50, y: 30, width: 180, height: 26), at: point)
+        }
+        precondition(accepts("AXTextField") && accepts("AXTextArea") && accepts("AXComboBox"))
+        precondition(accepts("AXTextField", "AXSearchField"))
+        precondition(accepts("AXTextField", "AXSecureTextField", writable: false))
+        precondition(!accepts("AXSlider") && !accepts("AXStaticText"))
+        precondition(!accepts("AXTextField", enabled: false) && !accepts("AXTextArea", writable: false))
+        precondition(!accepts("AXTextField", point: .zero), "An unrelated click left the old field focused")
+    }
+
+    @MainActor static func focusResponses() async throws {
+        var focus = HostFocusQuery()
+        var replies = [[String: Any]]()
+        func query(_ id: UInt32) {
+            focus.request(id: id, read: { $0.x == 80 }) { replies.append($0) }
+        }
+        focus.button(.left, down: false, at: .zero)
+        query(1)
+        focus.button(.left, down: false, at: CGPoint(x: 80, y: 40))
+        query(2)
+        query(3) // No new click.
+        for _ in 0..<50 where replies.isEmpty { try await Task.sleep(for: .milliseconds(20)) }
+        precondition(replies.count == 1 && replies[0]["type"] as? String == "text_focus")
+        precondition(replies[0]["id"] as? UInt32 == 2 && replies[0]["editable"] as? Bool == true)
+        focus.button(.left, down: false, at: .zero)
+        query(4)
+        focus.cancel()
+        try await Task.sleep(for: .milliseconds(180))
+        precondition(replies.count == 1, "A cancelled request replied after the session ended")
+
+        var editable = false
+        focus.button(.left, down: false, at: CGPoint(x: 80, y: 40))
+        focus.request(id: 5, read: { _ in
+            defer { editable = true }
+            return editable
+        }) { replies.append($0) }
+        for _ in 0..<50 where replies.count == 1 { try await Task.sleep(for: .milliseconds(20)) }
+        precondition(replies.count == 2 && replies.last?["editable"] as? Bool == true,
+                     "An editor that gains focus after the first probe should open the keyboard")
+    }
+
     static func cursorVisibility() throws {
+        let touch = HostOptions(["local_cursor": "1"], directLAN: true)
+        precondition(!touch.windowsController && !touch.showsCursor(inputAllowed: true, pointerLocked: false))
+        precondition(touch.showsCursor(inputAllowed: false, pointerLocked: false))
+        let watching = HostOptions(["local_cursor": "1"], forceViewOnly: true, directLAN: true)
+        precondition(watching.showsCursor(inputAllowed: true, pointerLocked: false))
         var windows = HostOptions(["controller_os": "Windows", "view_only": "0"])
         precondition(!windows.showsCursor(inputAllowed: true, pointerLocked: false))
         precondition(windows.showsCursor(inputAllowed: false, pointerLocked: false))
@@ -237,6 +456,9 @@ struct HostTests {
         precondition(lan.nextBitrate(9_000, congested: true) == 8_000)
         let manual = HostOptions(["bitrate": "35000", "abr": "0"])
         precondition(manual.nextBitrate(35_000, congested: false) == 35_000)
+        let remote = HostOptions(["bitrate": "6000"])
+        precondition(remote.nextBitrate(6_000, congested: true) == 4_800, "unexpected WAN congestion response")
+        precondition(remote.nextBitrate(6_000, congested: false) == 7_150)
         var options = HostOptions(["width": "1920", "height": "1080", "fps": "60"])
         let change = Data(#"{"type":"config","max_width":1280,"max_height":720,"bitrate_kbps":6000}"#.utf8)
         options.update(try JSONDecoder().decode(HostCommand.self, from: change))
@@ -244,6 +466,166 @@ struct HostTests {
         precondition(portrait.width == 404 && portrait.height == 720)
         precondition(options.fps == 60 && options.bitrate == 6_000)
         precondition(!options.hevc && HostOptions(["codecs": "h264,HeVc"]).hevc)
+    }
+
+    static func adaptiveQuality() throws {
+        var options = HostOptions(["bitrate": "6000", "abr": "1", "res_locked": "0"])
+        var control = HostRateControl(options)
+        func advance(_ windows: Int, queue: UInt32 = 0, skipped: Int = 0, inFlight: Int = 0,
+                     sendMS: Int = 4, frames: Int = 30) {
+            for _ in 0..<windows {
+                let width = options.size(width: 2560, height: 1440).width
+                control.decodeQueue = queue
+                control.skipped = skipped
+                control.encoded = frames
+                control.sendMS = sendMS
+                control.step(&options, inFlight: inFlight, encodedWidth: width, sourceWidth: 2560)
+            }
+        }
+        advance(1, queue: 2, skipped: 1, inFlight: 2, sendMS: 35)
+        precondition(control.bitrate == 6_000, "minor backpressure must not lower bitrate")
+        advance(1, sendMS: 36)
+        precondition(control.bitrate == 4_800)
+        advance(6, queue: 3)
+        precondition(options.width == 0)
+        advance(1, skipped: 2)
+        precondition(options.width == 1920 && options.height == 1080 && control.bitrate <= 1500)
+        advance(8, inFlight: 3)
+        precondition(options.width == 1280 && options.height == 720 && control.bitrate == 400)
+        advance(12, frames: 0)
+        advance(2)
+        precondition(control.bitrate == 400, "idle windows cannot count toward recovery")
+        advance(1)
+        precondition(control.bitrate == 710)
+        advance(9)
+        precondition(options.width == 1920 && options.height == 1080)
+        advance(12)
+        precondition(options.width == 0 && options.height == 0 && control.bitrate == 16_000)
+
+        options = HostOptions(["width": "1920", "height": "1080", "bitrate": "3000", "res_locked": "0"])
+        control = HostRateControl(options)
+        advance(12)
+        precondition(options.width == 0, "an automatic low start must recover native resolution")
+
+        options = HostOptions(["width": "1920", "height": "1080", "bitrate": "3000"])
+        control = HostRateControl(options)
+        advance(12)
+        precondition(options.width == 1920, "preserve explicit sizes from legacy viewers")
+        func config(_ json: String) throws {
+            options.update(try JSONDecoder().decode(HostCommand.self, from: Data(json.utf8)))
+            control = HostRateControl(options)
+        }
+        try config(#"{"type":"config","user_res_locked":false}"#)
+        advance(12)
+        precondition(options.width == 0)
+        try config(#"{"type":"config","user_res_locked":true}"#)
+        try config(#"{"type":"config","fps":30}"#)
+        advance(20, queue: 3)
+        precondition(options.width == 0 && control.bitrate == 400)
+
+        options = HostOptions(["abr": "0", "bitrate": "6000", "res_locked": "0"])
+        control = HostRateControl(options)
+        advance(20, queue: 3)
+        precondition(options.width == 0 && control.bitrate == 6_000)
+
+        options = HostOptions(["abr": "1", "bitrate": "6000", "res_locked": "1"])
+        control = HostRateControl(options)
+        advance(20, queue: 3)
+        precondition(options.width == 0 && control.bitrate == 400, "a resolution lock must still allow ABR")
+
+        options = HostOptions(["bitrate": "6000"])
+        control = HostRateControl(options)
+        advance(1, sendMS: 100, frames: 1)
+        for _ in 0..<12 {
+            control.step(&options, inFlight: 0, encodedWidth: 2560, sourceWidth: 2560)
+        }
+        precondition(control.bitrate == 4_800, "a single slow frame must not repeatedly degrade a static desktop")
+
+        options = HostOptions(["bitrate": "35000"])
+        control = HostRateControl(options)
+        advance(1, queue: 3, inFlight: 3)
+        precondition(control.bitrate == 35_000)
+        advance(2)
+        precondition(control.bitrate == 41_800)
+        advance(20, queue: 4)
+        precondition(control.bitrate == 8_000 && options.width == 0)
+        control = HostRateControl(options)
+        advance(1, queue: 5)
+        let reduced = control.bitrate
+        control.step(&options, inFlight: 0, encodedWidth: 2560, sourceWidth: 2560)
+        precondition(control.bitrate == reduced, "A stale decode report must not repeatedly throttle video")
+
+        options = HostOptions(["bitrate": "35000"], directLAN: true)
+        control = HostRateControl(options)
+        let initial = control.bitrate
+        precondition(initial < options.bitrate)
+        advance(4)
+        precondition(control.bitrate == initial, "Do not increase LAN bitrate before receiving a pong")
+        for _ in 0..<15 {
+            control.rttMS = 5
+            advance(2)
+        }
+        precondition(control.bitrate > initial && control.bitrate <= options.bitrate)
+        let peak = control.bitrate
+        control.rttMS = 120
+        advance(1)
+        precondition(control.bitrate < peak, "Slow LAN heartbeats must lower bitrate even when sends complete fast")
+        let backedOff = control.bitrate
+        advance(3)
+        precondition(control.bitrate == backedOff, "Apply a heartbeat sample only once")
+        control.decodeQueue = 8
+        precondition(control.frameLimit(options) == 1, "Keep sending fresh frames when the renderer is behind")
+        advance(1, queue: 8)
+        precondition(control.frameLimit(options) > 1)
+
+        // With a separate control socket, pongs can be fast while video falls behind.
+        options = HostOptions(["bitrate": "35000", "abr": "1", "res_locked": "0"], directLAN: true)
+        (options.width, options.height) = (0, 0) // Simulate a stream that recovered to native resolution.
+        control = HostRateControl(options)
+        let idle = control.bitrate
+        advance(5, sendMS: 100, frames: 1)
+        precondition(control.bitrate == idle, "An isolated slow frame on a quiet desktop is not sustained overload")
+        control.rttMS = 5
+        advance(1, skipped: 5, inFlight: 2)
+        precondition(options.width == 0, "A single burst must not rebuild the encoder")
+        advance(3, skipped: 5, inFlight: 2)
+        precondition(options.width == 1920 && options.height == 1080 && control.bitrate < 8000,
+                     "A backed-up LAN video stream must leave the native high-bitrate tier")
+        advance(5, sendMS: 75)
+        precondition(options.width == 1280 && options.height == 720, "Sustained send stalls require a second step")
+        let low = control.bitrate
+        for _ in 0..<8 {
+            control.rttMS = 5
+            advance(2, frames: 1)
+        }
+        precondition(options.width == 1280 && control.bitrate == low, "Sparse screen changes cannot prove spare capacity")
+        func healthyLAN(_ seconds: Int, frames: Int = 30) {
+            for _ in 0..<seconds {
+                advance(1, frames: frames)
+                control.rttMS = 5
+                advance(1, frames: frames)
+            }
+        }
+        healthyLAN(3)
+        precondition(control.bitrate > low && options.width == 1280, "Recover bitrate before resolution")
+        healthyLAN(4)
+        precondition(options.width == 1920 && options.height == 1080)
+        healthyLAN(14, frames: 24)
+        precondition(options.width == 1920, "A host delivering only 48 out of 60 fps should not jump to native")
+        healthyLAN(10)
+        precondition(options.width == 1920, "Native recovery requires a sustained high frame rate")
+        healthyLAN(3)
+        precondition(options.width == 0 && options.height == 0 && control.bitrate <= options.bitrate)
+
+        options = HostOptions(["bitrate": "35000", "abr": "1", "res_locked": "1"], directLAN: true)
+        control = HostRateControl(options)
+        advance(12, skipped: 4)
+        precondition(options.width == 0 && control.bitrate < 8000, "A resolution lock allows only bitrate changes")
+        options = HostOptions(["bitrate": "35000", "abr": "0"], directLAN: true)
+        control = HostRateControl(options)
+        control.rttMS = 250
+        advance(2, queue: 5)
+        precondition(control.bitrate == 35_000, "Preserve the manual LAN preset")
     }
 
     @MainActor static func encode(hevc: Bool) async throws {
@@ -328,11 +710,11 @@ struct HostTests {
     // Exercise the HTTP and WebSocket wire formats over real sockets without
     // opening a LAN port. Supply the route at the verified listener boundary.
     @MainActor static func lanListener(_ server: HostServer, _ port: HostServer.Port,
-                                       source: String = "192.168.1.55") async throws -> NWListener {
+                                       source: String = "192.168.1.55", local: String = "192.168.1.20") async throws -> NWListener {
         let parameters = NWParameters.tcp
         parameters.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
         let listener = try NWListener(using: parameters)
-        let route = LANHost.Route(local: "192.168.1.20", remote: source)
+        let route = LANHost.Route(local: local, remote: source)
         listener.newConnectionHandler = { connection in
             DispatchQueue.main.async { server.lan.onAccept?(connection, port, route) }
         }
@@ -342,6 +724,33 @@ struct HostTests {
         }
         precondition((listener.port?.rawValue ?? 0) > 0)
         return listener
+    }
+
+    @MainActor static func accountScreenShare() async throws {
+        let server = try HostServer(address: "127.0.0.1", secret: "account", hostname: "iPad", viewOnly: true)
+        // Use a documentation-only address so LANHost won't bind a physical interface.
+        let local = "192.0.2.20"
+        let listener = try await lanListener(server, .stream, local: local)
+        let client = URLSession(configuration: .ephemeral)
+        defer { client.invalidateAndCancel(); listener.cancel(); server.stop() }
+        var connected = false
+        server.onConnect = { [weak server] _, options in
+            precondition(options.viewOnly)
+            connected = true
+            server?.sendJSON(["type": "hello"])
+        }
+        server.onDisconnect = { connected = false }
+        let url = URL(string: "ws://127.0.0.1:\(listener.port!.rawValue)/stream?secret=account&view_only=0")!
+        let viewer = client.webSocketTask(with: url)
+        viewer.resume()
+        _ = try await viewer.receive()
+        precondition(connected && server.streamIsLAN && !server.clipboardAllowed)
+        // A periodic address refresh must keep a same-account viewer connected without a pairing tag.
+        server.configureLAN(deviceID: "ipad", addresses: [local], pairingTag: nil,
+                            discoverable: true, hostname: "iPad")
+        precondition(connected && !server.lan.discoverable, "Account sharing lost its untagged LAN stream")
+        server.configureLAN(deviceID: "ipad", addresses: [], pairingTag: nil, discoverable: false, hostname: "iPad")
+        precondition(!connected)
     }
 
     @MainActor static func approval(
@@ -450,6 +859,16 @@ struct HostTests {
         _ = try await request("/probe/ping", 200)
         let probe = try await request("/probe/burst", 200, body: Data(count: 512 * 1024))
         precondition(probe["bytes"] as? Int == 524288)
+        for (query, count) in [("", 2_097_152), ("?bytes=0", 262_144), ("?bytes=bad", 2_097_152),
+                               ("?bytes=524291", 524_291), ("?bytes=5000000", 4_194_304)] {
+            let url = URL(string: "http://127.0.0.1:\(server.gatewayPort)/probe/download" + query)!
+            let (data, response) = try await session.data(for: URLRequest(url: url, timeoutInterval: 5))
+            precondition((response as? HTTPURLResponse)?.statusCode == 200, "download probe was rejected")
+            precondition(response.mimeType == "application/octet-stream")
+            precondition(response.expectedContentLength == count && data.count == count)
+            precondition(data.first == 0x5a && data.last == 0x5a)
+        }
+        _ = try await request("/probe/download", 403, body: Data())
         _ = try await request("/host/capabilities", 403)
         _ = try await request("/host/capabilities", 403, key: "wrong")
         // The mesh forward presents a loopback source. It must never access LAN approval.
@@ -602,5 +1021,146 @@ struct HostTests {
             try await Task.sleep(for: .milliseconds(40))
         }
         precondition(board.data(forType: .png) == png)
+    }
+
+    static func encoderDrops() throws {
+        for flags: VTEncodeInfoFlags in [.frameDropped, [.asynchronous, .frameDropped]] {
+            do {
+                _ = try HostEncoder.output(status: noErr, flags: flags, sample: nil, timestamp: 1)
+                preconditionFailure("A dropped frame cannot produce video")
+            } catch is HostEncoder.DroppedFrame {}
+        }
+        // A malformed success and a real session error still need the existing recovery path.
+        for (status, flags) in [(noErr, VTEncodeInfoFlags()), (kVTInvalidSessionErr, .frameDropped)] {
+            do {
+                _ = try HostEncoder.output(status: status, flags: flags, sample: nil, timestamp: 2)
+                preconditionFailure("Missing samples cannot produce video")
+            } catch let error as HostEncoder.Failure {
+                precondition(error.status == status)
+            }
+        }
+    }
+
+    @MainActor static func receiverBackpressure() async throws {
+        let output = HostVideoOutput()
+        defer { output.stop() }
+        let query = ["video_ack": "1", "abr": "1", "bitrate": "35000"]
+        let options = HostOptions(query, directLAN: true)
+        precondition(options.videoAck && !options.resolutionLocked && options.size(width: 3840, height: 2160) == (1920, 1080))
+        precondition(HostRateControl(options).frameLimit(options) == 3)
+        precondition(!HostOptions(query).videoAck && !HostOptions(query, forceViewOnly: true, directLAN: true).videoAck)
+        precondition(!HostOptions([:], directLAN: true).videoAck)
+        let oldViewer = HostOptions(["bitrate": "35000"], directLAN: true)
+        precondition(!oldViewer.videoAck && oldViewer.size(width: 3840, height: 2160) == (1920, 1080))
+        for lock in [["res_locked": "1"], ["abr": "0"]] {
+            let fixed = HostOptions(query.merging(lock) { _, value in value }, directLAN: true)
+            precondition(fixed.size(width: 3840, height: 2160) == (3840, 2160))
+        }
+        var stamps = [UInt64]()
+        output.configure(width: 640, height: 360, options: options, bitrate: 2000, limit: 2) { result, epoch in
+            let frame = try! result.get()
+            stamps.append(frame.packet.withUnsafeBytes { UInt64(littleEndian: $0.loadUnaligned(fromByteOffset: 6, as: UInt64.self)) })
+            // Local TCP writes complete immediately even while the receiver is far behind.
+            output.sent(epoch)
+        }
+        func capture(_ count: Int) {
+            output.queue.async {
+                var image: CVPixelBuffer?
+                precondition(CVPixelBufferCreate(nil, 640, 360, kCVPixelFormatType_32BGRA, nil, &image) == noErr)
+                for _ in 0..<count { output.capture(image!) }
+            }
+        }
+        func wait(_ count: Int) async throws {
+            for _ in 0..<100 where stamps.count < count { try await Task.sleep(for: .milliseconds(10)) }
+            precondition(stamps.count == count)
+        }
+        for count in 1...3 {
+            capture(1)
+            try await wait(count)
+        }
+        capture(18)
+        output.acknowledge(UInt64.max)
+        try await Task.sleep(for: .milliseconds(300))
+        precondition(stamps.count == 3, "Local send completion must not permit a growing queue at a stalled receiver")
+        // A cumulative ack releases two slots; the 18 arrivals collapse to just the latest image.
+        output.acknowledge(stamps[1])
+        try await wait(4)
+        capture(1)
+        try await wait(5)
+        output.acknowledge(stamps[0])
+        output.acknowledge(stamps[1])
+        output.requestKeyframe()
+        try await Task.sleep(for: .milliseconds(80))
+        precondition(stamps.count == 5, "Duplicate and stale feedback cannot create more send slots")
+        output.acknowledge(stamps[4])
+        try await wait(6)
+        let peaks: HostVideoTiming = await withCheckedContinuation { reply in
+            output.takeStats { _, _, timing in reply.resume(returning: timing) }
+        }
+        precondition(peaks.encodePeakUS > 0 && peaks.ackPeakUS >= 300_000, "A later quick frame must not hide a long wait")
+        let reset: HostVideoTiming = await withCheckedContinuation { reply in
+            output.takeStats { _, _, timing in reply.resume(returning: timing) }
+        }
+        precondition(reset.encodePeakUS == 0 && reset.ackPeakUS == 0)
+    }
+
+    @MainActor static func captureBackpressure() async throws {
+        let output = HostVideoOutput()
+        defer { output.stop() }
+        var delivered = [(HostEncodedFrame, Int)]()
+        var failure: Error?
+        func configure(hevc: Bool) {
+            let options = HostOptions(["codecs": hevc ? "hevc" : "h264"])
+            output.configure(width: 640, height: 360, options: options, bitrate: 2000, limit: 1) { result, epoch in
+                do { delivered.append((try result.get(), epoch)) }
+                catch { failure = error }
+            }
+        }
+        func waitForFrames(_ count: Int) async throws {
+            for _ in 0..<200 where delivered.count < count {
+                if let failure { throw failure }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            precondition(delivered.count == count)
+        }
+        func metrics() async -> (Int, Int) {
+            await withCheckedContinuation { reply in
+                output.takeStats { inFlight, skipped, _ in reply.resume(returning: (inFlight, skipped)) }
+            }
+        }
+        configure(hevc: false)
+        precondition(!output.readyForInput, "Input must wait for the initial hello")
+        output.queue.async {
+            dispatchPrecondition(condition: .notOnQueue(.main))
+            var image: CVPixelBuffer?
+            precondition(CVPixelBufferCreate(nil, 640, 360, kCVPixelFormatType_32BGRA, nil, &image) == noErr)
+            for _ in 0..<8 { output.capture(image!) }
+        }
+        try await waitForFrames(1)
+        let blocked = await metrics()
+        precondition(blocked == (1, 6), "Hold the send slot and keep only the newest pending sample")
+        precondition(delivered[0].0.codec?.hasPrefix("avc1.") == true)
+        precondition(output.announce(delivered[0].1) && output.readyForInput)
+        precondition(!output.announce(delivered[0].1), "One hello per encoder")
+        output.sent(delivered[0].1)
+        try await waitForFrames(2)
+
+        // An outstanding send on the old codec must not release the new encoder's slot.
+        configure(hevc: true)
+        precondition(output.readyForInput, "A key or mouse release must still pass during reconfiguration")
+        try await waitForFrames(3)
+        precondition(delivered[2].0.codec?.hasPrefix("hev1.") == true)
+        precondition(!output.announce(delivered[1].1) && output.announce(delivered[2].1))
+        output.sent(delivered[1].1)
+        let switched = await metrics()
+        precondition(switched == (1, 0))
+        output.sent(delivered[2].1)
+        let idle = await metrics()
+        precondition(idle == (0, 0))
+        output.requestKeyframe()
+        output.stop()
+        precondition(!output.readyForInput && !output.announce(delivered[2].1))
+        let stopped = await metrics()
+        precondition(stopped == (0, 0) && delivered.count == 3 && failure == nil)
     }
 }

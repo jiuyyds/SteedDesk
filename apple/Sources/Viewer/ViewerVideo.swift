@@ -1,5 +1,83 @@
-import CoreMedia
+import AVFoundation
 import Foundation
+
+// Before iOS 17, the display layer itself owns both the video queue and decode notifications.
+protocol ViewerRenderer: AVQueuedSampleBufferRendering {
+    var status: AVQueuedSampleBufferRenderingStatus { get }
+    var requiresFlushToResumeDecoding: Bool { get }
+    var decodeFailureNotification: Notification.Name { get }
+    func flushAndRemoveImage()
+}
+
+extension AVSampleBufferDisplayLayer: ViewerRenderer {
+    var decodeFailureNotification: Notification.Name { .AVSampleBufferDisplayLayerFailedToDecode }
+}
+
+@available(iOS 17, macOS 14, *)
+extension AVSampleBufferVideoRenderer: ViewerRenderer {
+    var decodeFailureNotification: Notification.Name { Self.didFailToDecodeNotification }
+    func flushAndRemoveImage() { flush(removingDisplayedImage: true) }
+}
+
+/// The main actor submits work in wire order. The same queue owns the parser,
+/// enqueues samples and flushes the renderer, even across rapid reconnects.
+final class ViewerVideoProcessor: @unchecked Sendable {
+    // The sample is fully populated before handoff and is never mutated again.
+    struct Frame: @unchecked Sendable {
+        let sample: CMSampleBuffer
+        let size: CGSize
+    }
+
+    private let queue = DispatchQueue(label: "SteedDesk.ViewerVideo", qos: .userInitiated)
+    private var video: ViewerVideo
+    private let output: (any ViewerRenderer)?
+    @MainActor private let legacyLayer: AVSampleBufferDisplayLayer?
+    @MainActor private var generation = 0
+    @MainActor private(set) var hevc: Bool
+
+    @MainActor init(hevc: Bool, layer: AVSampleBufferDisplayLayer) {
+        self.hevc = hevc
+        video = ViewerVideo(hevc: hevc)
+        if #available(iOS 17, macOS 14, *) {
+            output = layer.sampleBufferRenderer
+            legacyLayer = nil
+        } else {
+            output = nil
+            legacyLayer = layer
+        }
+    }
+
+    @MainActor func prepare(_ wire: Data) async throws -> Frame {
+        let current = generation
+        let result: Result<Frame, Error> = await withCheckedContinuation { completion in
+            queue.async {
+                dispatchPrecondition(condition: .notOnQueue(.main))
+                completion.resume(returning: Result {
+                    let sample = try self.video.sample(wire)
+                    self.output?.enqueue(sample)
+                    return Frame(sample: sample, size: self.video.size)
+                })
+            }
+        }
+        guard current == generation else { throw CancellationError() }
+        let frame = try result.get()
+        // Only iOS 15/16 need the layer itself to accept an already prepared sample.
+        legacyLayer?.enqueue(frame.sample)
+        return frame
+    }
+
+    @MainActor func flush(resetTo codec: Bool? = nil, removeImage: Bool = false) {
+        generation &+= 1
+        if let codec { hevc = codec }
+        queue.async {
+            if let codec { self.video = ViewerVideo(hevc: codec) }
+            if removeImage { self.output?.flushAndRemoveImage() }
+            else { self.output?.flush() }
+        }
+        if removeImage { legacyLayer?.flushAndRemoveImage() }
+        else { legacyLayer?.flush() }
+    }
+}
 
 /// Converts one SteedDesk Annex B access unit to the length-prefixed format AVFoundation accepts.
 struct ViewerVideo {

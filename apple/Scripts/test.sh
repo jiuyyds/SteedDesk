@@ -12,6 +12,12 @@ export MACOSX_DEPLOYMENT_TARGET=14.0
 export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
 arch="$(uname -m)"
 target="$(rustc -vV | awk '/^host:/ {print $2}')"
+# These UIKit checks need a foreground window to run. Keep them buildable
+# against the minimum iOS version even when testing on a Mac.
+if ios_sdk="$(xcrun --sdk iphoneos --show-sdk-path 2>/dev/null)"; then
+    xcrun swiftc -typecheck -warnings-as-errors -target arm64-apple-ios15.0 -sdk "$ios_sdk" \
+        apple/Sources/Viewer/*.swift apple/Tests/IOS*.swift
+fi
 cargo test --locked -p freedesk-core -p freedesk-windows-ipc -p steeddesk-apple
 cargo test --locked --manifest-path apple/Rust/Mesh/Cargo.toml --target "$target" --lib
 cargo build --locked --manifest-path apple/Rust/Mesh/Cargo.toml --target "$target"

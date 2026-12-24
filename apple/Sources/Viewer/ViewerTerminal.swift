@@ -28,7 +28,7 @@ struct ViewerTerminal: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                     Color.clear.frame(height: 1).id("bottom")
                 }
-                .onChange(of: output) { reader.scrollTo("bottom", anchor: .bottom) }
+                .onValueChange(of: output) { _ in reader.scrollTo("bottom", anchor: .bottom) }
                 .padding(12)
                 .foregroundStyle(.white)
                 .background(.black, in: RoundedRectangle(cornerRadius: 10))

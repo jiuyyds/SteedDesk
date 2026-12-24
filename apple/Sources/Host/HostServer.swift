@@ -18,9 +18,12 @@ final class HostServer {
 
     @MainActor private final class Peer {
         let connection: NWConnection
+        // Preserve the upgrade, hello and video order without blocking other connections.
+        let queue = DispatchQueue(label: "SteedDesk.HostPeer", qos: .userInitiated)
         let port: Port
         let route: LANHost.Route?
         var credential: SHA256.Digest?
+        var controlToken: String?
         let started = ProcessInfo.processInfo.systemUptime
         var request: HostRequest?
         var probeBytes = 0
@@ -45,6 +48,9 @@ final class HostServer {
     #if os(macOS)
     var onInput: ((Data) -> Void)?
     private var pasteboard: NSPasteboard?
+    private var addressExpiry: Task<Void, Never>? {
+        didSet { oldValue?.cancel() }
+    }
     #endif
     var onFailure: ((Error) -> Void)?
     private(set) var gatewayPort: UInt16 = 0
@@ -59,6 +65,7 @@ final class HostServer {
     private var listeners = [NWListener]()
     private var peers = [ObjectIdentifier: Peer]()
     private var stream: Peer?
+    private var control: Peer?
     private var clipboard: Peer?
     private var startup: CheckedContinuation<Void, Error>?
 
@@ -91,9 +98,32 @@ final class HostServer {
     }
 
     func configureLAN(deviceID: String, addresses: [String], pairingTag: String?, discoverable: Bool, hostname: String) {
-        let addresses = viewOnly && pairingTag?.isEmpty != false ? [] : addresses
+        // Account broadcasts identify the host by its registered device ID.
+        // Only temporary invitations have a pairing tag. Neither accepts LAN grants.
+        let addresses = viewOnly && deviceID.isEmpty && pairingTag?.isEmpty != false ? [] : addresses
+        #if os(macOS)
+        // Discovery polls every second. Give an established account stream one
+        // more poll, without retaining listeners, handshakes or temporary grants.
+        if !viewOnly, let stream, let route = stream.route, !addresses.contains(route.local),
+           stream.credential == digest, case .ready = stream.connection.state,
+           !deviceID.isEmpty, deviceID == lan.deviceID, pairingTag == nil, lan.pairingTag == nil {
+            if addressExpiry == nil {
+                addressExpiry = Task { [weak self, weak stream] in
+                    try? await Task.sleep(for: .seconds(2))
+                    guard !Task.isCancelled, let stream else { return }
+                    self?.close(stream)
+                }
+            }
+        } else {
+            addressExpiry = nil
+        }
+        #endif
         for peer in peers.values {
-            if let route = peer.route, !addresses.contains(route.local) { close(peer) }
+            guard let route = peer.route, !addresses.contains(route.local) else { continue }
+            #if os(macOS)
+            if addressExpiry != nil, upgraded(peer) { continue }
+            #endif
+            close(peer)
         }
         lan.configure(deviceID: deviceID, addresses: addresses, pairingTag: pairingTag,
                       discoverable: !viewOnly && discoverable, hostname: hostname)
@@ -113,6 +143,10 @@ final class HostServer {
     private func matchesStream(_ key: String, from peer: Peer) -> Bool {
         guard let stream, stream.route == peer.route else { return false }
         return stream.credential == SHA256.hash(data: Data(key.utf8))
+    }
+
+    private func upgraded(_ peer: Peer) -> Bool {
+        peer === stream || peer === control || peer === clipboard
     }
 
     func start() async throws {
@@ -193,15 +227,21 @@ final class HostServer {
         guard peers.removeValue(forKey: ObjectIdentifier(peer)) != nil else { return }
         peer.connection.forceCancel()
         #if os(macOS)
+        if peer === stream { addressExpiry = nil }
         if peer === clipboard {
             peer.clipboard?.stop()
             clipboard = nil
         }
         #endif
         if peer === stream {
-            if let clipboard { close(clipboard) }
             stream = nil
+            if let control { close(control) }
+            if let clipboard { close(clipboard) }
             onDisconnect?()
+        } else if peer === control {
+            // Never fall back with potentially held keys after losing a bound controller.
+            control = nil
+            disconnect()
         }
     }
 
@@ -213,10 +253,10 @@ final class HostServer {
         }
         let peer = Peer(connection, port: port, route: route)
         peers[ObjectIdentifier(peer)] = peer
-        connection.start(queue: .main)
+        connection.start(queue: peer.queue)
         receive(peer)
         DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self, weak peer] in
-            guard let self, let peer, peer !== self.stream else { return }
+            guard let self, let peer, peer !== self.stream, peer !== self.control else { return }
             #if os(macOS)
             guard peer.clipboard?.active != true else { return }
             #endif
@@ -232,9 +272,9 @@ final class HostServer {
                 guard let data, !data.isEmpty, error == nil else { return self.close(peer) }
                 do {
                     peer.socket.buffer.append(data)
-                    if peer !== self.stream && peer !== self.clipboard {
+                    if !self.upgraded(peer) {
                         try self.handshake(peer)
-                        if peer !== self.stream, peer !== self.clipboard, peer.pendingSends > 0 { return }
+                        if !self.upgraded(peer), peer.pendingSends > 0 { return }
                     }
                     try self.handleFrames(peer)
                     if done { self.close(peer) }
@@ -270,6 +310,17 @@ final class HostServer {
         }
         guard let response = request.upgrade else { return reply(peer, "400 Bad Request") }
         guard let key = request.query["secret"], !key.isEmpty else { return reply(peer, "403 Forbidden") }
+        if request.path == "/control" {
+            guard control == nil, let stream, !stream.viewOnly, matchesStream(key, from: peer),
+                  let token = stream.controlToken, request.query["control_token"] == token else {
+                return reply(peer, "403 Forbidden")
+            }
+            control = peer
+            peer.request = nil
+            send(response, to: peer)
+            sendJSON(["type": "control_ready"])
+            return
+        }
         if request.path == "/clipboard" {
             #if os(macOS)
             guard clipboardAllowed, clipboard == nil, matchesStream(key, from: peer) else {
@@ -281,7 +332,7 @@ final class HostServer {
             send(response, to: peer)
             let channel = ClipboardChannel(role: .host) { [weak self, weak peer] opcode, data in
                 guard let self, let peer, self.clipboard === peer else { return }
-                self.send(HostWebSocket.encode(opcode: opcode, payload: data), to: peer)
+                self.send(data, to: peer, opcode: opcode)
             }
             channel.board = pasteboard ?? .general
             peer.clipboard = channel
@@ -293,10 +344,16 @@ final class HostServer {
         }
         guard authorized(key, for: peer) else { return reply(peer, "403 Forbidden") }
         guard stream == nil else { return reply(peer, "409 Conflict") }
-        let options = HostOptions(request.query, userAgent: request.headers["user-agent"] ?? "", forceViewOnly: viewOnly)
+        let options = HostOptions(request.query, userAgent: request.headers["user-agent"] ?? "",
+                                  forceViewOnly: viewOnly, directLAN: peer.route != nil)
         peer.viewOnly = options.viewOnly
+        #if os(macOS)
+        if !peer.viewOnly, request.query["split_control"] == "1" {
+            peer.controlToken = UUID().uuidString
+        }
+        #endif
         // Consume any one-time grant on upgrade. From here only this connection's
-        // digest and route can open the auxiliary clipboard or end the stream.
+        // digest and route can open auxiliary channels or end the stream.
         peer.credential = SHA256.hash(data: Data(key.utf8))
         // Keep the name the local user approved throughout the session.
         let raw = (peer.credential == digest ? request.query["controller"] : lan.approvedController) ?? ""
@@ -311,9 +368,18 @@ final class HostServer {
 
     private func gateway(_ peer: Peer, _ request: HostRequest) {
         let route = (request.method, request.path)
-        // prepare_native_stream measures the link before sending credentials.
+        // Gateway probes precede authentication. Broadcast hosts only support the legacy probes.
         if route == ("GET", "/probe/ping") {
             return reply(peer, "200 OK", ["ok": true])
+        }
+        if !viewOnly, route == ("GET", "/probe/download") {
+            let requested = request.query["bytes"].flatMap(UInt.init) ?? 2 * 1024 * 1024
+            let count = Int(min(4 * 1024 * 1024, max(256 * 1024, requested)))
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: \(count)\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n"
+            send(Data(head.utf8), to: peer) { [weak self, weak peer] in
+                if let peer { self?.sendProbe(to: peer, remaining: count) }
+            }
+            return
         }
         if route == ("POST", "/probe/burst") {
             let elapsed = max(0.001, ProcessInfo.processInfo.systemUptime - peer.started)
@@ -369,6 +435,24 @@ final class HostServer {
         }
     }
 
+    // Keep at most one chunk pending per connection, including for slow or stalled readers.
+    private static let probeChunk = Data(repeating: 0x5a, count: 64 * 1024)
+
+    private func sendProbe(to peer: Peer, remaining: Int) {
+        let chunk = Self.probeChunk.prefix(remaining)
+        let last = remaining == chunk.count
+        send(chunk, to: peer, final: last) { [weak self, weak peer] in
+            guard let self, let peer else { return }
+            if last {
+                // Let TCP flush the final partial chunk before closing the gateway connection.
+                self.peers.removeValue(forKey: ObjectIdentifier(peer))
+                peer.connection.cancel()
+            } else {
+                self.sendProbe(to: peer, remaining: remaining - chunk.count)
+            }
+        }
+    }
+
     private func reply(_ peer: Peer, _ status: String, _ json: [String: Any] = ["ok": false]) {
         guard let body = try? JSONSerialization.data(withJSONObject: json) else { return close(peer) }
         reply(peer, status, body: body)
@@ -382,13 +466,16 @@ final class HostServer {
     }
 
     private func handleFrames(_ peer: Peer) throws {
-        while stream === peer || clipboard === peer, let frame = try peer.socket.next() {
+        while upgraded(peer), let frame = try peer.socket.next() {
             #if os(macOS)
             if let channel = peer.clipboard, frame.opcode == 1 || frame.opcode == 2 {
                 channel.receive(frame.opcode, frame.payload)
                 continue
             }
             #endif
+            // Keep RFC 6455 ping/close on each socket. Application commands and
+            // input belong to exactly one socket, including during negotiation.
+            if frame.opcode == 1 || frame.opcode == 2, peer !== (control ?? stream) { continue }
             switch frame.opcode {
             case 1:
                 if let command = HostCommand.decode(frame.payload, viewOnly: peer.viewOnly) {
@@ -401,7 +488,7 @@ final class HostServer {
             case 8:
                 close(peer)
             case 9:
-                send(HostWebSocket.encode(opcode: 10, payload: frame.payload), to: peer)
+                send(frame.payload, to: peer, opcode: 10)
             default: break
             }
         }
@@ -410,7 +497,9 @@ final class HostServer {
     func sendJSON(_ message: [String: Any]) {
         guard let stream else { return }
         var payload = message
-        if stream.viewOnly, message["type"] as? String == "hello" {
+        let type = message["type"] as? String
+        if type == "hello" { payload["control_token"] = stream.controlToken }
+        if stream.viewOnly, type == "hello" {
             payload["view_only"] = true
             payload["clipboard_enabled"] = false
             payload["supports_terminal"] = false
@@ -418,27 +507,34 @@ final class HostServer {
             payload["supports_text_input"] = false
         }
         guard let data = try? JSONSerialization.data(withJSONObject: payload) else { return }
-        send(HostWebSocket.encode(opcode: 1, payload: data), to: stream)
+        let target = type == "hello" || type == "error" ? stream : (control ?? stream)
+        send(data, to: target, opcode: 1)
     }
 
     func sendVideo(_ data: Data, completion: @escaping @MainActor @Sendable () -> Void) {
         guard let stream else { return }
-        send(HostWebSocket.encode(opcode: 2, payload: data), to: stream, completion: completion)
+        send(data, to: stream, opcode: 2, completion: completion)
     }
 
-    private func send(_ data: Data, to peer: Peer, completion: (@MainActor @Sendable () -> Void)? = nil) {
-        let length = data.count
+    private func send(_ data: Data, to peer: Peer, opcode: UInt8? = nil, final: Bool = false,
+                      completion: (@MainActor @Sendable () -> Void)? = nil) {
+        // Reserve capacity before enqueueing work so a slow send cannot grow the queue.
+        let length = data.count + (opcode == nil ? 0 : HostWebSocket.headerSize(data.count))
         let limit = (viewOnly ? 4 : 32) * 1024 * 1024
         guard peer.pendingSends < 32, peer.pendingBytes + length <= limit else { return close(peer) }
         peer.pendingSends += 1
         peer.pendingBytes += length
-        peer.connection.send(content: data, completion: .contentProcessed { [weak self, weak peer] error in
-            DispatchQueue.main.async { [weak self, weak peer] in
-                guard let self, let peer else { return }
-                peer.pendingSends -= 1
-                peer.pendingBytes -= length
-                if error != nil { self.close(peer) } else { completion?() }
-            }
-        })
+        peer.queue.async { [weak self, weak peer, connection = peer.connection] in
+            let content = opcode.map { HostWebSocket.encode(opcode: $0, payload: data) } ?? data
+            connection.send(content: content, contentContext: final ? .finalMessage : .defaultMessage,
+                            isComplete: true, completion: .contentProcessed { [weak self, weak peer] error in
+                DispatchQueue.main.async { [weak self, weak peer] in
+                    guard let self, let peer, self.peers[ObjectIdentifier(peer)] != nil else { return }
+                    peer.pendingSends -= 1
+                    peer.pendingBytes -= length
+                    if error != nil { self.close(peer) } else { completion?() }
+                }
+            })
+        }
     }
 }

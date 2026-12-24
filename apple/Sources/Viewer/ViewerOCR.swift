@@ -14,28 +14,33 @@ struct ViewerSnapshot: Identifiable, Sendable {
         return ViewerSnapshot(image: result)
     }
 
-    static func capture(_ pixels: CVPixelBuffer) -> ViewerSnapshot? {
+    private static func image(_ pixels: CVPixelBuffer) -> ViewerSnapshot? {
         var frame: CGImage?
         guard VTCreateCGImageFromCVPixelBuffer(pixels, options: nil, imageOut: &frame) == noErr,
               let frame else { return nil }
         return ViewerSnapshot(image: frame)
     }
 
+    static func capture(_ pixels: CVPixelBuffer, orientation: CGImagePropertyOrientation) async -> ViewerSnapshot? {
+        image(pixels)?.oriented(orientation)
+    }
+
     // The display renderer may not expose a pixel buffer. Decode one requested sync sample instead.
-    @MainActor static func decode(_ sample: CMSampleBuffer) async -> ViewerSnapshot? {
+    static func decode(_ sample: CMSampleBuffer, orientation: CGImagePropertyOrientation = .up) async -> ViewerSnapshot? {
         guard let format = sample.formatDescription else { return nil }
         var decoder: VTDecompressionSession?
         let status = VTDecompressionSessionCreate(allocator: nil, formatDescription: format,
             decoderSpecification: nil, imageBufferAttributes: nil, outputCallback: nil, decompressionSessionOut: &decoder)
         guard status == noErr, let decoder else { return nil }
         defer { VTDecompressionSessionInvalidate(decoder) }
-        return await withCheckedContinuation { continuation in
+        let snapshot: ViewerSnapshot? = await withCheckedContinuation { continuation in
             let result = VTDecompressionSessionDecodeFrame(decoder, sampleBuffer: sample,
                 flags: [._EnableAsynchronousDecompression], infoFlagsOut: nil) { status, _, pixels, _, _ in
-                continuation.resume(returning: status == noErr ? pixels.flatMap(Self.capture) : nil)
+                continuation.resume(returning: status == noErr ? pixels.flatMap(Self.image) : nil)
             }
             if result != noErr { continuation.resume(returning: nil) }
         }
+        return snapshot?.oriented(orientation)
     }
 
     // A normalized top-left selection stays accurate through window resizes and rotation.
@@ -133,6 +138,6 @@ struct ViewerOCR: View {
                 if !Task.isCancelled { status = "无法识别文字，请重新框选" }
             }
         }
-        .onChange(of: text) { copied = false }
+        .onValueChange(of: text) { _ in copied = false }
     }
 }

@@ -1,0 +1,121 @@
+import UIKit
+
+/// Exercise the same controls used by the viewer in a foreground simulator window.
+@MainActor
+enum IOSSurfaceTests {
+    static func localPointer() {
+        let pointer = ViewerPointerOverlay()
+        let parent = CALayer()
+        parent.addSublayer(pointer.layer)
+        var viewport = ViewerViewport()
+        let point = CGPoint(x: 0.25, y: 0.75)
+        pointer.update(visible: true, point: point, viewport: viewport)
+        precondition(pointer.layer.isHidden, "Wait for an actual video rect")
+
+        let landscape = CGRect(x: 0, y: 0, width: 400, height: 300)
+        let video = CGSize(width: 800, height: 400)
+        viewport.layout(in: landscape, video: video)
+        pointer.update(visible: true, point: point, viewport: viewport)
+        precondition(!pointer.layer.isHidden && pointer.layer.position == CGPoint(x: 100, y: 200))
+        let size = pointer.layer.bounds.size
+        precondition(size.width > 0 && size.height > 0 && pointer.layer.anchorPoint == .zero)
+        viewport.pinch(by: 2, at: CGPoint(x: 200, y: 150))
+        viewport.pan(by: CGPoint(x: 60, y: -20))
+        pointer.update(visible: true, point: point, viewport: viewport)
+        precondition(pointer.layer.position == CGPoint(x: 60, y: 230) && pointer.layer.bounds.size == size)
+        viewport.layout(in: landscape, video: video, focus: point, visibleBottom: 160)
+        pointer.update(visible: true, point: point, viewport: viewport)
+        precondition(pointer.layer.position == CGPoint(x: 60, y: 144), "Apply the same keyboard offset as the video")
+        viewport.layout(in: CGRect(x: 0, y: 0, width: 300, height: 400), video: video, focus: point)
+        let moved = viewport.movePointer(from: point, by: CGPoint(x: 200, y: -30))
+        pointer.update(visible: true, point: moved, viewport: viewport)
+        precondition(pointer.layer.position == CGPoint(x: 272, y: 195), "Follow a trackpad pan after rotation")
+        pointer.update(visible: false, point: moved, viewport: viewport)
+        precondition(pointer.layer.isHidden && pointer.layer.animationKeys()?.isEmpty != false)
+    }
+
+    static func run(in view: UIView) {
+        localPointer()
+        let session = ViewerSession(url: URL(string: "ws://127.0.0.1:48191/stream?secret=x")!)
+        session.receiveControl(#"{"type":"hello","supports_text_input":true}"#)
+        let canvas = ViewerSurface.Canvas(frame: view.bounds)
+        canvas.session = session
+        view.addSubview(canvas)
+        defer { canvas.removeFromSuperview(); session.stop() }
+        canvas.update(mouse: true, fitRequest: 0)
+        canvas.layoutIfNeeded()
+        let pad = canvas.subviews.compactMap { $0 as? ViewerMousePad }.first!
+        precondition(canvas.bounds.contains(pad.frame))
+        var actions: [ViewerMousePad.Action] = []
+        pad.onAction = { actions.append($0) }
+        func buttons(in node: UIView) -> [UIButton] {
+            node.subviews.compactMap { $0 as? UIButton } + node.subviews.flatMap(buttons)
+        }
+        let controls = buttons(in: pad)
+        let trackpad = controls.first { $0.accessibilityLabel == "移动指针" }!
+        precondition(!trackpad.isSelected)
+        session.receiveControl(#"{"type":"pointer_position","id":1,"x":160,"y":180,"width":640,"height":360}"#)
+        precondition(session.position == CGPoint(x: 0.25, y: 0.5))
+        trackpad.sendActions(for: .touchUpInside)
+        precondition(actions.isEmpty && pad.trackpadEnabled, "Entering trackpad mode must not click the remote desktop")
+        session.receiveControl(#"{"type":"pointer_position","id":2,"x":320,"y":90,"width":640,"height":360}"#)
+        precondition(session.position == CGPoint(x: 0.5, y: 0.25), "Recheck the host cursor on activation")
+        canvas.update(mouse: true, fitRequest: 0)
+        precondition(trackpad.isSelected && trackpad.configuration?.title == "移动指针")
+        trackpad.sendActions(for: .touchUpInside)
+        precondition(actions.isEmpty && !pad.trackpadEnabled && trackpad.accessibilityLabel == "移动指针")
+        let left = controls.first { $0.accessibilityLabel == "左键" }!
+        left.sendActions(for: .touchUpInside)
+        controls.first { $0.accessibilityLabel == "右键" }!.sendActions(for: .touchUpInside)
+        controls.first { $0.accessibilityLabel == "向上滚动" }?.sendActions(for: .touchUpInside)
+        controls.first { $0.accessibilityLabel == "向下滚动" }?.sendActions(for: .touchUpInside)
+        precondition(actions == [.click(0), .click(2), .wheel(120), .wheel(-120)])
+
+        let hold = controls.first { $0.accessibilityLabel == "长按" }!
+        actions.removeAll()
+        precondition(!hold.isSelected && !left.isSelected)
+        hold.sendActions(for: .touchUpInside)
+        precondition(hold.isSelected && left.isSelected && actions == [.drag(true)])
+        trackpad.sendActions(for: .touchUpInside)
+        canvas.update(mouse: true, fitRequest: 0)
+        precondition(trackpad.isSelected && left.isSelected && hold.isSelected)
+        left.sendActions(for: .touchUpInside)
+        precondition(!hold.isSelected && !left.isSelected && trackpad.isSelected)
+        precondition(actions == [.drag(true), .drag(false)], "Tapping left must release without another click")
+
+        actions.removeAll()
+        hold.sendActions(for: .touchUpInside)
+        hold.sendActions(for: .touchUpInside)
+        precondition(!hold.isSelected && !left.isSelected && actions == [.drag(true), .drag(false)])
+        left.sendActions(for: .touchUpInside)
+        precondition(actions.last == .click(0), "Exiting long press must restore ordinary clicks")
+
+        hold.sendActions(for: .touchUpInside)
+        session.releaseInput()
+        precondition(!left.isSelected && !hold.isSelected, "A session reset must clear the held button")
+        hold.sendActions(for: .touchUpInside)
+        session.click(0, at: .zero)
+        session.receiveControl(#"{"type":"text_focus","id":1,"editable":true}"#)
+        canvas.update(mouse: false, fitRequest: 0)
+        precondition(pad.superview == nil)
+        precondition(!left.isSelected && !hold.isSelected && actions.last == .drag(false))
+        let field = canvas.subviews.compactMap { $0 as? ViewerTextField }.first!
+        precondition(field.isFirstResponder)
+        field.resignFirstResponder()
+        precondition(!session.keyboardVisible)
+        canvas.update(mouse: false, fitRequest: 0)
+        precondition(field.superview == nil && canvas.isFirstResponder)
+        canvas.update(mouse: true, fitRequest: 0)
+        let restored = canvas.subviews.compactMap { $0 as? ViewerMousePad }.first!
+        precondition(restored.trackpadEnabled && trackpad.isSelected, "Opening the keyboard must not exit trackpad mode")
+        let terminal = UITextField(frame: CGRect(x: 20, y: 64, width: 200, height: 32))
+        view.addSubview(terminal)
+        precondition(terminal.becomeFirstResponder())
+        canvas.update(mouse: false, fitRequest: 0)
+        precondition(terminal.isFirstResponder, "Telemetry must not steal keyboard focus from a sheet")
+        terminal.removeFromSuperview()
+        session.receiveControl(#"{"type":"hello","view_only":true}"#)
+        canvas.update(mouse: true, fitRequest: 0)
+        precondition(!canvas.isFirstResponder && !canvas.subviews.contains { $0 is ViewerMousePad })
+    }
+}

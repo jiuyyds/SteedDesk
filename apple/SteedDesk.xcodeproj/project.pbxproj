@@ -15,6 +15,8 @@
 		17876B288DEA8711E4F84885 /* HostInput.swift in Sources */ = {isa = PBXBuildFile; fileRef = B65F537831AA50AC7317E204 /* HostInput.swift */; };
 		18759E5396FB87EFDE16A41B /* ViewerInput.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5A488AEEAEB2851AA766CF51 /* ViewerInput.swift */; };
 		1D18644D051BDEE78AED63E0 /* ViewerSurface.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3244E6C6F726D57F7C834976 /* ViewerSurface.swift */; };
+		1D18A011B3C84251AE75A310 /* ViewerMousePad.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1D18A011B3C84251AE75A311 /* ViewerMousePad.swift */; };
+		1D18A011B3C84251AE75A312 /* ViewerTextField.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1D18A011B3C84251AE75A313 /* ViewerTextField.swift */; };
 		22E943A238A8BB7F599D2F5D /* DeskStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = FF59D86CEE291F9958587B74 /* DeskStore.swift */; };
 		247AFE1DD3B4AC1AA2639F50 /* ViewerClipboard.swift in Sources */ = {isa = PBXBuildFile; fileRef = F3D347E23EA68A0AE9209DB0 /* ViewerClipboard.swift */; };
 		2D4B4FCF03D843DFC393E26D /* RemoteViewer.swift in Sources */ = {isa = PBXBuildFile; fileRef = C331021C6CBB01A13E884316 /* RemoteViewer.swift */; };
@@ -114,6 +116,8 @@
 		02C72B6D1A028CBEF966F5FE /* HostProtocol.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = HostProtocol.swift; sourceTree = "<group>"; };
 		04B593BFDA36B467C77DAFDE /* lib.rs */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text; path = lib.rs; sourceTree = "<group>"; };
 		04D3CBF34943B89AF0B3434D /* build-rust.sh */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.script.sh; path = "build-rust.sh"; sourceTree = "<group>"; };
+		1D18A011B3C84251AE75A311 /* ViewerMousePad.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ViewerMousePad.swift; sourceTree = "<group>"; };
+		1D18A011B3C84251AE75A313 /* ViewerTextField.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ViewerTextField.swift; sourceTree = "<group>"; };
 		221A1BB029BD8168BC12D700 /* iOS.md */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = net.daringfireball.markdown; path = iOS.md; sourceTree = "<group>"; };
 		269513AA4259EA7460A2CB29 /* ViewerSocket.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = ViewerSocket.swift; sourceTree = "<group>"; };
 		26D7E661E97952F97E785184 /* SteedDesk-Bridging-Header.h */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.h; path = "SteedDesk-Bridging-Header.h"; sourceTree = "<group>"; };
@@ -436,6 +440,8 @@
 				6A5E5D1AE4FDEB1384D89AAC /* ClipboardChannel.swift */,
 				F3D347E23EA68A0AE9209DB0 /* ViewerClipboard.swift */,
 				5A488AEEAEB2851AA766CF51 /* ViewerInput.swift */,
+				1D18A011B3C84251AE75A311 /* ViewerMousePad.swift */,
+				1D18A011B3C84251AE75A313 /* ViewerTextField.swift */,
 				2D319B2EFCA288A9CAA857EE /* ViewerSession.swift */,
 				269513AA4259EA7460A2CB29 /* ViewerSocket.swift */,
 				3244E6C6F726D57F7C834976 /* ViewerSurface.swift */,
@@ -687,6 +693,8 @@
 				5D5486042C60BC8B788F997A /* ViewerSession.swift in Sources */,
 				41F7B91AECF81D9B637A4500 /* ViewerSocket.swift in Sources */,
 				1D18644D051BDEE78AED63E0 /* ViewerSurface.swift in Sources */,
+				1D18A011B3C84251AE75A310 /* ViewerMousePad.swift in Sources */,
+				1D18A011B3C84251AE75A312 /* ViewerTextField.swift in Sources */,
 				2FC17F543C998CCDB00F8202 /* ViewerTerminal.swift in Sources */,
 				72EBBA054D11F3F6BD4EB8B3 /* ViewerVideo.swift in Sources */,
 				DBFE1A902F2350B2AA6A3239 /* ViewerOCR.swift in Sources */,

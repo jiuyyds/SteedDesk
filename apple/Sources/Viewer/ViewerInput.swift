@@ -100,6 +100,8 @@ struct ViewerKey: Hashable {
 struct ViewerKeyboard {
     private var held = Set<ViewerKey>()
 
+    var hasHeldKeys: Bool { !held.isEmpty }
+
     func isDown(_ key: ViewerKey) -> Bool { held.contains(key) }
 
     mutating func key(_ key: ViewerKey, down: Bool) -> [Data] {
@@ -231,5 +233,118 @@ enum ViewerInput {
             withUnsafeBytes(of: Int16(clamping: delta).littleEndian) { data.append(contentsOf: $0) }
         }
         return data
+    }
+}
+
+/// The visible video rect is local to the viewer. Only explicit input is mapped back to the host.
+struct ViewerViewport {
+    private(set) var frame = CGRect.zero
+    private var bounds = CGRect.zero
+    private var video = CGSize.zero
+    private var zoom: CGFloat = 1
+    private var visibleBottom: CGFloat?
+    private var restingY: CGFloat?
+
+    mutating func layout(in bounds: CGRect, video: CGSize, focus: CGPoint? = nil, visibleBottom: CGFloat? = nil) {
+        if self.bounds != bounds || self.video != video {
+            let center = focus ?? normalized(CGPoint(x: self.bounds.midX, y: self.bounds.midY), clamp: true)
+            self.bounds = bounds
+            self.video = video
+            self.visibleBottom = nil
+            restingY = nil
+            guard !bounds.isEmpty, video.width > 0, video.height > 0 else {
+                frame = .zero
+                if video == .zero { zoom = 1 }
+                return
+            }
+            place(center ?? CGPoint(x: 0.5, y: 0.5), at: CGPoint(x: bounds.midX, y: bounds.midY))
+        }
+
+        // The keyboard changes how far we can pan, never the scale used to fit the desktop.
+        guard self.visibleBottom != visibleBottom, !frame.isEmpty else { return }
+        self.visibleBottom = visibleBottom
+        if let restingY { frame.origin.y = restingY }
+        restingY = nil
+        if let visibleBottom, let focus {
+            restingY = frame.minY
+            let margin = min(16, (visibleBottom - bounds.minY) / 2)
+            let overlap = location(of: focus).y + margin - visibleBottom
+            guard overlap > 0 else { return }
+            frame.origin.y -= overlap
+        }
+        constrain()
+    }
+
+    mutating func reset() {
+        guard !frame.isEmpty else { return }
+        zoom = 1
+        place(CGPoint(x: 0.5, y: 0.5), at: CGPoint(x: bounds.midX, y: bounds.midY))
+    }
+
+    mutating func pinch(by factor: CGFloat, at anchor: CGPoint) {
+        guard let point = normalized(anchor, clamp: true) else { return }
+        let pivot = location(of: point)
+        zoom = min(5, max(1, zoom * factor))
+        place(point, at: pivot)
+    }
+
+    mutating func pan(by delta: CGPoint) {
+        guard !frame.isEmpty else { return }
+        restingY = nil
+        frame = frame.offsetBy(dx: delta.x, dy: delta.y)
+        constrain()
+    }
+
+    private mutating func place(_ point: CGPoint, at anchor: CGPoint) {
+        restingY = nil
+        let scale = min(bounds.width / video.width, bounds.height / video.height)
+        let size = CGSize(width: video.width * scale * zoom, height: video.height * scale * zoom)
+        frame = CGRect(x: anchor.x - point.x * size.width, y: anchor.y - point.y * size.height,
+                       width: size.width, height: size.height)
+        constrain()
+    }
+
+    // A short side can move within the letterbox. A long side must cover the viewport.
+    private mutating func constrain() {
+        func limit(_ origin: CGFloat, _ start: CGFloat, _ end: CGFloat) -> CGFloat {
+            min(max(start, end), max(min(start, end), origin))
+        }
+        frame.origin.x = limit(frame.minX, bounds.minX, bounds.maxX - frame.width)
+        frame.origin.y = limit(frame.minY, bounds.minY, (visibleBottom ?? bounds.maxY) - frame.height)
+    }
+
+    func normalized(_ location: CGPoint, clamp: Bool = false) -> CGPoint? {
+        ViewerInput.normalized(location, in: frame, video: frame.size, clamp: clamp)
+    }
+
+    func location(of point: CGPoint) -> CGPoint {
+        CGPoint(x: frame.minX + point.x * frame.width, y: frame.minY + point.y * frame.height)
+    }
+
+    func cursor(at point: CGPoint) -> CGPoint {
+        let area = frame.intersection(bounds)
+        let start = location(of: point)
+        return CGPoint(x: min(area.maxX, max(area.minX, start.x)),
+                       y: min(area.maxY, max(area.minY, start.y)))
+    }
+
+    mutating func movePointer(from point: CGPoint, by delta: CGPoint) -> CGPoint {
+        guard !frame.isEmpty, delta != .zero else { return point }
+        // Convert screen points to remote coordinates using the displayed size, including zoom.
+        let target = CGPoint(x: min(1, max(0, point.x + delta.x / frame.width)),
+                             y: min(1, max(0, point.y + delta.y / frame.height)))
+        // Move only the cropped axes, keeping the remote target fixed as the video pans.
+        let margin = min(28, min(bounds.width, bounds.height) / 6)
+        // After a manual pan the pointer may already be inside the margin. Never pull it back.
+        let inner = bounds.insetBy(dx: margin, dy: margin).union(CGRect(origin: cursor(at: point), size: .zero))
+        let position = location(of: target)
+        if frame.width > bounds.width && delta.x != 0 {
+            frame.origin.x += delta.x > 0 ? min(0, inner.maxX - position.x) : max(0, inner.minX - position.x)
+        }
+        if frame.height > bounds.height && delta.y != 0 {
+            frame.origin.y += delta.y > 0 ? min(0, inner.maxY - position.y) : max(0, inner.minY - position.y)
+        }
+        constrain()
+        return target
     }
 }

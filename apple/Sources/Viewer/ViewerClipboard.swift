@@ -1,5 +1,4 @@
 import SwiftUI
-import UniformTypeIdentifiers
 
 /// Desktop sessions start bidirectional sharing after the first video handshake.
 /// iOS only reads/writes the pasteboard when the user presses Send or Copy.
@@ -89,7 +88,7 @@ final class ViewerClipboard: ObservableObject {
             }
         } disconnected: { [weak self] in self?.connectionLost() }
         timer = Task { [weak self] in
-            do { try await Task.sleep(for: .seconds(10)) } catch { return }
+            do { try await Task.sleep(nanoseconds: 10_000_000_000) } catch { return }
             self?.connectionLost()
         }
         channel.start()
@@ -143,20 +142,13 @@ final class ViewerClipboard: ObservableObject {
     #if os(iOS)
     func copyRemote() {
         guard active, let remote else { return }
-        switch remote {
-        case .text(let text): UIPasteboard.general.string = text
-        case .png(let png): UIPasteboard.general.setData(png, forPasteboardType: UTType.png.identifier)
-        }
+        ClipboardChannel.write(remote, to: .general)
         notice = "已将远端" + remote.title + "拷贝到本机"
     }
 
     func sendLocal() {
         guard active, let channel else { return }
-        let sent: Bool
-        let board = UIPasteboard.general
-        if let text = board.string, !text.isEmpty { sent = channel.publish(.text(text)) }
-        else if let image = board.image?.pngData() { sent = channel.publish(.png(image)) }
-        else { sent = false }
+        let sent = channel.publish(from: .general)
         notice = sent ? "正在发送到远端剪贴板" : "请复制不超过 4 MB 的文字或 20 MB 的图片"
     }
     #endif
