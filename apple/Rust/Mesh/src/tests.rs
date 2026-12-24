@@ -197,6 +197,7 @@ async fn relay_node() -> Mesh {
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn stream_port_can_be_reached_through_a_local_public_node() {
+    use easytier::tunnel::ring::create_ring_tunnel_pair;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpStream,
@@ -223,6 +224,26 @@ async fn stream_port_can_be_reached_through_a_local_public_node() {
         let mut buf = [0; 4];
         stream.read_exact(&mut buf).await.unwrap();
         assert_eq!(&buf, b"ping");
+
+        // A punched tunnel can appear while the caller is reusing the local forwards.
+        let sender = host.instance.get_peer_manager();
+        let viewer = client.instance.get_peer_manager();
+        let (a, b) = create_ring_tunnel_pair();
+        let ((), (peer, conn)) = tokio::try_join!(
+            sender.add_tunnel_as_server(a, false),
+            viewer.add_client_tunnel(b, false),
+        )
+        .unwrap();
+        let (reused, direct) = client.forward(host.ip, 50123).await.unwrap().unwrap();
+        assert!(ports == reused);
+        assert!(direct);
+        viewer.close_peer_conn(peer, &conn).await.unwrap();
+        while viewer.get_peer_map().has_peer(sender.my_peer_id())
+            || viewer.get_msg_dst_peer_ipv4(&host.ip).await.0.is_empty()
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(client.route(host.ip).await, Some(false));
     })
     .await
     .expect("a third local EasyTier node did not relay traffic");

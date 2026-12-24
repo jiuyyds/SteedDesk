@@ -72,25 +72,37 @@ actor DeskMesh {
         return dk_mesh_set_hosting(handle, enabled ? 1 : 0, gatewayPort, streamPort) == 1
     }
 
-    func forward(to ipv4: String, streamPort: UInt16 = 48191) async throws -> (gateway: UInt16, stream: UInt16, direct: Bool) {
+    func forward(to ipv4: String, streamPort: UInt16? = nil,
+                 probing: Bool = false, requireDirect: Bool = false) async throws -> (gateway: UInt16, stream: UInt16, direct: Bool) {
         guard !ipv4.utf8.contains(0) else { throw MeshError.forward }
         let current = generation
-        let directOnly = configuration?.directOnly == true
-        let deadline = ContinuousClock.now + .seconds(directOnly ? 25 : 8)
+        let directOnly = requireDirect || configuration?.directOnly == true
+        let start = DispatchTime.now()
+        let deadline = start + .seconds(directOnly ? 25 : 8)
+        // Only the first forward waits for a punched tunnel. A custom stream
+        // port from capabilities retargets the existing route immediately.
+        let directDeadline = start + .milliseconds(probing ? 3000 : 800)
         while true {
             try Task.checkCancellation()
             // A sign-out or a change of network can happen during the sleep below.
             guard generation == current, let handle else { throw MeshError.inactive }
             var ports = DKMeshPorts()
-            let status = ipv4.withCString { dk_mesh_forward(handle, $0, streamPort, &ports) }
+            let status = ipv4.withCString { dk_mesh_forward(handle, $0, streamPort ?? 48191, &ports) }
+            let now = DispatchTime.now()
             switch status {
-            case 1 where directOnly: throw MeshError.directUnavailable
+            case 1 where directOnly:
+                // Account networks may report a relay while a direct tunnel is being negotiated.
+                guard now < deadline else { throw MeshError.directUnavailable }
+                try await Task.sleep(nanoseconds: 200_000_000)
+            case 1 where streamPort == nil && now < directDeadline:
+                let remaining = directDeadline.uptimeNanoseconds - now.uptimeNanoseconds
+                try await Task.sleep(nanoseconds: min(remaining, 100_000_000))
             case 1, 2: return (ports.gateway, ports.stream, status == 2)
             case 0:
-                guard ContinuousClock.now < deadline else {
+                guard now < deadline else {
                     throw directOnly ? MeshError.directUnavailable : MeshError.unreachable
                 }
-                try await Task.sleep(for: .milliseconds(200))
+                try await Task.sleep(nanoseconds: 200_000_000)
             default: throw MeshError.forward
             }
         }

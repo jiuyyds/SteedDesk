@@ -186,13 +186,13 @@ impl Mesh {
         let [peer] = peers.as_slice() else {
             return None;
         };
-        if self.instance.get_global_ctx().p2p_only() {
-            // EasyTier's has_directly_connected_conn excludes hole-punched
-            // connections. Both kinds of live peer-map tunnel are one hop.
-            let peer = manager.get_peer_map().get_peer_by_id(*peer)?;
-            return peer.has_live_conns().then_some(true);
-        }
-        Some(manager.has_directly_connected_conn(*peer))
+        // EasyTier's has_directly_connected_conn excludes hole-punched
+        // connections. Both kinds of live peer-map tunnel are one hop.
+        let direct = manager
+            .get_peer_map()
+            .get_peer_by_id(*peer)
+            .is_some_and(|peer| peer.has_live_conns());
+        (direct || !self.instance.get_global_ctx().p2p_only()).then_some(direct)
     }
 
     async fn forward(&mut self, ip: Ipv4Addr, stream: u16) -> Result<Option<(Ports, bool)>, ()> {

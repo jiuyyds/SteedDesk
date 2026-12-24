@@ -3,14 +3,15 @@
 mod consent;
 mod discovery;
 use freedesk_core::{
-    adaptive::NetworkSample,
     api::{ApiClient, ApiError, PatchDeviceRequest, PublicNode, RegisterDeviceRequest, PLATFORM},
     connection::{
-        cancel_lan_control, fetch_host_capabilities, poll_lan_control, prepare_lan_stream,
-        probe_mesh_bandwidth, request_lan_control, select_tier, ConnectCandidates,
+        cancel_lan_control, fetch_host_capabilities, poll_lan_control, prepare_lan_stream_fast,
+        probe_remote_bandwidth_with_size, request_lan_control, select_fast_connect_tier,
+        ConnectCandidates,
     },
     lan::{compute_pairing_tag, sanitize_lan_ips},
     mesh::derive_deterministic_ipv4,
+    model::{RouteKind, StreamConnectResult},
     session::{ActiveTempPairing, PairingRole},
 };
 use serde::Deserialize;
@@ -20,6 +21,10 @@ use std::ffi::{c_char, CStr, CString};
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 enum LocalRequest {
+    Address {
+        id: String,
+    },
+    UpdateEndpoint,
     LanTick {
         config: discovery::Config,
     },
@@ -37,15 +42,13 @@ enum LocalRequest {
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 enum Request {
-    Address {
-        id: String,
-    },
     SendOtp {
         email: String,
     },
     Login {
         email: String,
         password: String,
+        device_id: Option<String>,
     },
     Register {
         email: String,
@@ -54,25 +57,33 @@ enum Request {
     Verify {
         email: String,
         code: String,
+        device_id: Option<String>,
     },
     Refresh {
         token: String,
     },
     Logout {
         token: String,
+        id: Option<String>,
     },
+    LatestRelease,
     RegisterDevice {
         token: String,
         id: String,
         name: String,
         ip: String,
         allow: bool,
+        evict_device_id: Option<String>,
     },
     Bootstrap {
         token: String,
     },
     Devices {
         token: String,
+    },
+    Reorder {
+        token: String,
+        device_ids: Vec<String>,
     },
     Heartbeat {
         token: String,
@@ -82,8 +93,8 @@ enum Request {
     Update {
         token: String,
         id: String,
-        name: String,
-        allow: bool,
+        name: Option<String>,
+        allow: Option<bool>,
     },
     Delete {
         token: String,
@@ -106,13 +117,11 @@ enum Request {
         token: String,
     },
     PrepareLan {
-        ips: Vec<String>,
-        port: u16,
-        secret: String,
+        #[serde(flatten)]
+        target: LanTarget,
         quality: String,
-        device_id: Option<String>,
-        pairing_code: Option<String>,
     },
+    ProbeLan(LanTarget),
     LanRequest {
         ip: String,
         port: u16,
@@ -135,6 +144,20 @@ enum Request {
         quality: String,
         direct: bool,
     },
+    Probe {
+        port: u16,
+        secret: String,
+        direct: bool,
+    },
+}
+
+#[derive(Deserialize)]
+struct LanTarget {
+    ips: Vec<String>,
+    port: u16,
+    secret: String,
+    device_id: Option<String>,
+    pairing_code: Option<String>,
 }
 
 fn peers(nodes: &[PublicNode]) -> Vec<&str> {
@@ -153,25 +176,74 @@ fn pairing(session: ActiveTempPairing, nodes: &[PublicNode], host_ips: &[String]
     })
 }
 
+const MESH_FORWARD: &str = "127.0.0.1";
+
 // Route type comes from EasyTier, not the loopback address of the TCP forward.
-async fn prepare(port: u16, secret: &str, quality: &str, direct: bool) -> Result<Value, String> {
-    let host = "127.0.0.1";
-    let probe = probe_mesh_bandwidth(host, port, direct).await?;
-    let caps = fetch_host_capabilities(host, port, secret).await?;
+fn mesh_route(direct: bool) -> RouteKind {
+    if direct {
+        RouteKind::P2p
+    } else {
+        RouteKind::Relay
+    }
+}
+
+async fn mesh_stream_port(port: u16, secret: &str) -> Result<u16, String> {
+    if port == 0 || secret.trim().is_empty() {
+        return Err("缺少目标设备信息".into());
+    }
+    let caps = fetch_host_capabilities(MESH_FORWARD, port, secret).await?;
     caps.check_available()?;
-    let tier = select_tier(
-        quality,
-        NetworkSample {
-            is_p2p: direct,
-            rtt_ms: probe.rtt_ms,
-            throughput_mbps: probe.throughput_mbps,
-            packet_loss_pct: 0.0,
-        },
-    );
-    Ok(
-        json!({"stream_port": caps.stream_port, "tier":tier, "rtt_ms":probe.rtt_ms,
-        "route": if direct { "p2p" } else { "relay" }}),
-    )
+    if caps.stream_port == 0 {
+        return Err("目标串流端口无效".into());
+    }
+    Ok(caps.stream_port)
+}
+
+async fn prepare(port: u16, secret: &str, quality: &str, direct: bool) -> Result<Value, String> {
+    let started = std::time::Instant::now();
+    let stream_port = mesh_stream_port(port, secret).await?;
+    let rtt_ms = (started.elapsed().as_secs_f64() * 100_000.0).round() / 100.0;
+    let route = mesh_route(direct);
+    let tier = select_fast_connect_tier(quality, route);
+    Ok(json!({"stream_port":stream_port, "tier":tier, "rtt_ms":rtt_ms, "route":route}))
+}
+
+async fn probe(ip: &str, port: u16, route: RouteKind) -> Result<Value, ApiError> {
+    let bytes = if route == RouteKind::Relay {
+        512 * 1024
+    } else {
+        2 * 1024 * 1024
+    };
+    let metrics = probe_remote_bandwidth_with_size(ip, port, bytes)
+        .await
+        .map_err(ApiError::InvalidResponse)?;
+    Ok(json!({"route":route, "rtt_ms":metrics.rtt_ms, "throughput_mbps":metrics.throughput_mbps}))
+}
+
+impl LanTarget {
+    async fn prepare(self, quality: &str) -> Result<Option<StreamConnectResult>, ApiError> {
+        let device_id = self.device_id.filter(|id| !id.trim().is_empty());
+        let pairing_code = self.pairing_code.filter(|code| !code.trim().is_empty());
+        if self.port == 0
+            || self.secret.trim().is_empty()
+            || (device_id.is_none() && pairing_code.is_none())
+        {
+            return Err(ApiError::InvalidResponse("缺少局域网目标信息".into()));
+        }
+        let candidates = ConnectCandidates {
+            lan_ips: sanitize_lan_ips(&self.ips)
+                .into_iter()
+                .filter(|ip| check_peer(ip, self.port).is_ok())
+                .collect(),
+            expected_device_id: device_id,
+            expected_pairing_code: pairing_code,
+            gateway_port: Some(self.port),
+            virtual_ip: None,
+        };
+        prepare_lan_stream_fast(&candidates, "", &self.secret, quality, false)
+            .await
+            .map_err(ApiError::InvalidResponse)
+    }
 }
 
 fn check_peer(ip: &str, port: u16) -> Result<(), ApiError> {
@@ -186,22 +258,36 @@ async fn dispatch(req: Request) -> Result<Value, ApiError> {
     use Request::*;
     let api = ApiClient::default();
     Ok(match req {
-        Address { id } => json!(derive_deterministic_ipv4(&id)),
         SendOtp { email } => json!(api.send_email_otp(&email).await?),
-        Login { email, password } => json!(api.login(&email, &password, None).await?),
+        Login {
+            email,
+            password,
+            device_id,
+        } => json!(api.login(&email, &password, device_id.as_deref()).await?),
         Register { email, password } => json!(api.register(&email, &password).await?),
-        Verify { email, code } => json!(api.verify_email_otp(&email, &code, None).await?),
+        Verify {
+            email,
+            code,
+            device_id,
+        } => json!(
+            api.verify_email_otp(&email, &code, device_id.as_deref())
+                .await?
+        ),
         Refresh { token } => json!(api.refresh(&token).await?),
-        Logout { token } => {
-            api.logout(&token).await?;
+        Logout { token, id } => {
+            api.logout_device(&token, id.as_deref()).await?;
             json!(true)
         }
+        LatestRelease => json!({
+            "release": api.fetch_latest_release(PLATFORM, freedesk_core::api::ARCH).await?
+        }),
         RegisterDevice {
             token,
             id,
             name,
             ip,
             allow,
+            evict_device_id,
         } => {
             json!(
                 api.register_device(
@@ -217,7 +303,7 @@ async fn dispatch(req: Request) -> Result<Value, ApiError> {
                         allow_remote: allow,
                         prefer_virtual_display: false,
                         device_pubkey: None,
-                        evict_device_id: None,
+                        evict_device_id,
                     }
                 )
                 .await?
@@ -228,6 +314,7 @@ async fn dispatch(req: Request) -> Result<Value, ApiError> {
             json!({"mesh": b.mesh, "peers": peers(&b.public_nodes)})
         }
         Devices { token } => json!(api.list_devices(&token).await?),
+        Reorder { token, device_ids } => json!(api.reorder_devices(&token, &device_ids).await?),
         Heartbeat { token, id, ip } => {
             api.heartbeat_with_lan(&token, &id, Some(&ip), &discovery::local_ips())
                 .await?;
@@ -244,8 +331,8 @@ async fn dispatch(req: Request) -> Result<Value, ApiError> {
                     &token,
                     &id,
                     &PatchDeviceRequest {
-                        device_name: Some(name),
-                        allow_remote: Some(allow),
+                        device_name: name,
+                        allow_remote: allow,
                         ..Default::default()
                     }
                 )
@@ -275,38 +362,21 @@ async fn dispatch(req: Request) -> Result<Value, ApiError> {
                 .await?
         ),
         Destroy { code, token } => json!(api.destroy_temp_pairing(&code, &token).await?),
-        PrepareLan {
-            ips,
-            port,
-            secret,
-            quality,
-            device_id,
-            pairing_code,
-        } => {
-            let device_id = device_id.filter(|id| !id.trim().is_empty());
-            let pairing_code = pairing_code.filter(|code| !code.trim().is_empty());
-            if port == 0 || secret.is_empty() || (device_id.is_none() && pairing_code.is_none()) {
-                return Err(ApiError::InvalidResponse("缺少局域网目标信息".into()));
-            }
-            let candidates = ConnectCandidates {
-                lan_ips: sanitize_lan_ips(&ips)
-                    .into_iter()
-                    .filter(|ip| check_peer(ip, port).is_ok())
-                    .collect(),
-                expected_device_id: device_id,
-                expected_pairing_code: pairing_code,
-                gateway_port: Some(port),
-                virtual_ip: None,
-            };
-            match prepare_lan_stream(&candidates, "", &secret, &quality, false)
-                .await
-                .map_err(ApiError::InvalidResponse)?
-            {
+        PrepareLan { target, quality } => match target.prepare(&quality).await? {
+            None => json!({"reachable":false}),
+            Some(plan) => json!({"reachable":true, "plan":{
+                "target_ip":plan.target_ip, "stream_port":plan.stream_port, "tier":plan.tier,
+                "route":plan.route, "rtt_ms":plan.measured_rtt_ms
+            }}),
+        },
+        ProbeLan(target) => {
+            let port = target.port;
+            match target.prepare("auto").await? {
                 None => json!({"reachable":false}),
-                Some(plan) => json!({"reachable":true, "plan":{
-                    "target_ip":plan.target_ip, "stream_port":plan.stream_port, "tier":plan.tier,
-                    "route":plan.route, "rtt_ms":plan.measured_rtt_ms
-                }}),
+                Some(plan) => {
+                    let result = probe(&plan.target_ip, port, plan.route).await?;
+                    json!({"reachable":true, "target_ip":plan.target_ip, "probe":result})
+                }
             }
         }
         LanRequest {
@@ -349,6 +419,16 @@ async fn dispatch(req: Request) -> Result<Value, ApiError> {
         } => prepare(port, &secret, &quality, direct)
             .await
             .map_err(ApiError::InvalidResponse)?,
+        Probe {
+            port,
+            secret,
+            direct,
+        } => {
+            mesh_stream_port(port, &secret)
+                .await
+                .map_err(ApiError::InvalidResponse)?;
+            probe(MESH_FORWARD, port, mesh_route(direct)).await?
+        }
     })
 }
 
@@ -356,6 +436,12 @@ fn run(input: &[u8]) -> Value {
     // No Tokio runtime or HTTP client is needed for a discovery tick or local decision.
     if let Ok(local) = serde_json::from_slice::<LocalRequest>(input) {
         let value = match local {
+            LocalRequest::Address { id } => json!(derive_deterministic_ipv4(&id)),
+            LocalRequest::UpdateEndpoint => json!({
+                "base_url": freedesk_core::DEFAULT_API_BASE_URL,
+                "platform": PLATFORM,
+                "arch": freedesk_core::api::ARCH
+            }),
             LocalRequest::LanTick { config } => discovery::tick(config),
             LocalRequest::LanStop => {
                 discovery::stop();
@@ -380,7 +466,11 @@ fn run(input: &[u8]) -> Value {
     else {
         return json!({"error":"网络初始化失败"});
     };
-    match runtime.block_on(dispatch(request)) {
+    reply(runtime.block_on(dispatch(request)))
+}
+
+fn reply(result: Result<Value, ApiError>) -> Value {
+    match result {
         Ok(value) => json!({"value":value}),
         Err(ApiError::Remote {
             status,
@@ -389,6 +479,14 @@ fn run(input: &[u8]) -> Value {
         }) => {
             json!({"error": message, "status": status, "code": code})
         }
+        Err(ApiError::DeviceLimitReached {
+            max_devices,
+            message,
+            devices,
+        }) => json!({
+            "error": message, "status": 409, "code": "DEVICE_LIMIT_REACHED",
+            "limit": {"max_devices": max_devices, "devices": devices}
+        }),
         Err(ApiError::InvalidResponse(message)) => json!({"error":message}),
         Err(ApiError::Transport(_)) => {
             json!({"code":"NETWORK_ERROR", "error":"无法连接 SteedDesk 服务，请检查网络后重试"})

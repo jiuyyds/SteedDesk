@@ -1087,7 +1087,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lan_probe_succeeds_without_virtual_ip_and_selects_lan_tier() {
+    async fn lan_probe_measures_the_link_without_a_virtual_ip() {
         let port = spawn_mock_gateway("dev-host-1", "secret-1", true, None).await;
         let res = prepare_native_stream_with_candidates(
             ConnectCandidates {
@@ -1109,8 +1109,50 @@ mod tests {
         assert_eq!(res.route, RouteKind::Lan);
         assert_eq!(res.target_ip, "127.0.0.1");
         assert!(res.is_p2p);
-        assert_eq!(res.tier.id, QualityTierId::Lan);
-        assert_eq!(res.tier.bitrate_kbps, 35_000);
+        assert!(res.measured_mbps >= 500.0);
+        assert!(res.measured_rtt_ms.is_finite() && res.measured_rtt_ms >= 0.0);
+    }
+
+    #[test]
+    fn auto_lan_tier_uses_measured_latency_only_for_the_speed_probe() {
+        // A busy test machine can exceed 20 ms even on loopback.
+        let mut sample = NetworkSample {
+            is_p2p: true,
+            throughput_mbps: 500.0,
+            rtt_ms: 20.0,
+            packet_loss_pct: 0.0,
+        };
+        let tier = select_tier_for_route("auto", sample, RouteKind::Lan);
+        assert_eq!(tier.id, QualityTierId::Lan);
+        assert_eq!(tier.bitrate_kbps, 35_000);
+        sample.rtt_ms = 21.0;
+        assert_eq!(
+            select_tier_for_route("auto", sample, RouteKind::Lan).id,
+            QualityTierId::Ultra
+        );
+        assert_eq!(
+            select_fast_connect_tier("auto", RouteKind::Lan).id,
+            QualityTierId::Lan
+        );
+    }
+
+    #[tokio::test]
+    async fn fast_lan_connection_works_when_bandwidth_test_is_unavailable() {
+        let port = spawn_gateway_with_burst("pc", "key", true, None, false).await;
+        let candidates = ConnectCandidates {
+            lan_ips: vec!["127.0.0.1".into()],
+            expected_device_id: Some("pc".into()),
+            gateway_port: Some(port),
+            ..Default::default()
+        };
+        let plan = prepare_lan_stream_fast(&candidates, "PC", "key", "auto", false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(plan.route, RouteKind::Lan);
+        assert_eq!(plan.tier.id, QualityTierId::Lan);
+        assert_eq!(plan.tier.bitrate_kbps, 35_000);
+        assert_eq!((plan.tier.width, plan.tier.height, plan.tier.fps), (0, 0, 60));
     }
 
     #[tokio::test]

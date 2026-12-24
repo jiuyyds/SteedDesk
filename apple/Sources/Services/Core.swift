@@ -1,19 +1,23 @@
+import CryptoKit
 import Foundation
 
 struct DeskError: LocalizedError {
     let message: String
     let status: Int?
     let code: String?
+    let limit: DeviceLimit?
 
-    init(_ message: String, status: Int? = nil, code: String? = nil) {
+    init(_ message: String, status: Int? = nil, code: String? = nil, limit: DeviceLimit? = nil) {
         self.message = message
         self.status = status
         self.code = code
+        self.limit = limit
     }
 
     var errorDescription: String? {
         switch code {
         case "INVALID_REFRESH_TOKEN", "UNAUTHORIZED": return "登录已过期，请重新登录"
+        case "DEVICE_REVOKED": return "本机已从账号中移除，请重新登录"
         case "INVALID_OTP": return "验证码有误或已过期"
         case "INVALID_CREDENTIALS": return "邮箱或密码有误"
         case "EMAIL_EXISTS": return "邮箱已注册，请直接登录"
@@ -28,6 +32,7 @@ enum Core {
         let error: String?
         let status: Int?
         let code: String?
+        let limit: DeviceLimit?
     }
 
     static func call<T: Decodable>(_ action: String, _ fields: [String: Any]) async throws -> T {
@@ -53,12 +58,17 @@ enum Core {
     private static func invoke<T: Decodable>(_ input: Data) throws -> T {
         let reply = String(decoding: input, as: UTF8.self).withCString { desk_call($0) }
         defer { desk_free(reply) }
+        return try decode(Data(bytes: reply, count: strlen(reply)))
+    }
+
+    static func decode<T: Decodable>(_ data: Data) throws -> T {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
         do {
-            let result = try decoder.decode(Reply<T>.self, from: Data(bytes: reply, count: strlen(reply)))
+            let result = try decoder.decode(Reply<T>.self, from: data)
             guard let value = result.value else {
-                throw DeskError(result.error ?? "服务返回空数据", status: result.status, code: result.code)
+                throw DeskError(result.error ?? "服务返回空数据", status: result.status,
+                                code: result.code, limit: result.limit)
             }
             return value
         } catch is DecodingError {
@@ -83,6 +93,42 @@ struct OTP: Decodable {
     let devCode: String?
 }
 
+struct DeviceIdentities {
+    var defaults = UserDefaults.standard
+
+    // Password and OTP logins need an ID before the server returns a user ID.
+    // Migrate earlier installations without assigning a second slot to a known account.
+    private func identityKey(_ email: String) -> String {
+        "loginID." + Data(SHA256.hash(data: Data(email.lowercased().utf8))).base64EncodedString()
+    }
+
+    func loginID(for email: String) -> String? {
+        if let id = defaults.string(forKey: identityKey(email)) { return id }
+        let saved = defaults.dictionaryRepresentation()
+        let mapped = Set(saved.compactMap { $0.key.hasPrefix("loginID.") ? $0.value as? String : nil })
+        let legacy = saved.contains { key, value in
+            key.hasPrefix("device.") && !mapped.contains(value as? String ?? "")
+        }
+        return legacy ? nil : UUID().uuidString.lowercased()
+    }
+
+    func savedID(for user: Account.User) -> String? {
+        defaults.string(forKey: "device." + user.id)
+    }
+
+    func remember(_ user: Account.User, proposedID: String?) -> String {
+        let id = savedID(for: user) ?? proposedID ?? UUID().uuidString.lowercased()
+        defaults.set(id, forKey: "device." + user.id)
+        defaults.set(id, forKey: identityKey(user.email))
+        return id
+    }
+}
+
+struct DeviceLimit: Decodable {
+    let maxDevices: Int
+    let devices: [Device]
+}
+
 struct Device: Decodable, Identifiable {
     let id: String
     let deviceName: String
@@ -91,15 +137,22 @@ struct Device: Decodable, Identifiable {
     let allowRemote: Bool
     let lastSeenAt: TimeInterval
     var lanIps: [String]?
+    var isOffline: Bool?
+    var hostname: String?
 
     var isIOS: Bool { os.lowercased() == "ios" }
-    func isOnline(at now: TimeInterval) -> Bool { now - lastSeenAt <= 90 }
+    func isOnline(at now: TimeInterval, lan: LANTarget? = nil) -> Bool {
+        isOffline != true && (lan?.peer != nil || now - lastSeenAt <= 300)
+    }
 
     func canControl(myID: String, now: TimeInterval, lan: LANTarget? = nil) -> Bool {
-        guard id != myID, !isIOS else { return false }
+        !isIOS && canConnect(myID: myID, now: now, lan: lan)
+    }
+
+    func canConnect(myID: String, now: TimeInterval, lan: LANTarget? = nil) -> Bool {
+        guard id != myID, isOnline(at: now, lan: lan) else { return false }
         if let peer = lan?.peer { return peer.allowRemote && !peer.busy }
-        return allowRemote && isOnline(at: now) &&
-            (Self.isMeshAddress(virtualIp ?? "") || lan?.ips.isEmpty == false)
+        return allowRemote && (Self.isMeshAddress(virtualIp ?? "") || lan?.ips.isEmpty == false)
     }
 
     static func isMeshAddress(_ ip: String) -> Bool {
@@ -108,6 +161,22 @@ struct Device: Decodable, Identifiable {
             && parts.count == 4 && parts[0] == "10" && parts[1] == "144"
             && parts.suffix(2).allSatisfy { UInt8($0).map(String.init) == $0 }
     }
+}
+
+extension Array where Element == Device {
+    // Slots are positions in the full server response, including this device.
+    func moving(_ id: String, to target: String) -> [String]? {
+        var ids = map(\.id)
+        guard id != target, let from = ids.firstIndex(of: id), let to = ids.firstIndex(of: target) else { return nil }
+        ids.insert(ids.remove(at: from), at: to)
+        return ids
+    }
+}
+
+struct SpeedProbe: Decodable {
+    let route: String
+    let rttMs: Double
+    let throughputMbps: Double
 }
 
 struct MeshCredentials: Decodable {
@@ -215,7 +284,8 @@ struct StreamPlan: Decodable {
             .init(name: "fps", value: String(tier.fps)),
             .init(name: "bitrate", value: String(tier.bitrateKbps)),
             .init(name: "codecs", value: hevc ? "hevc,h264" : "h264"),
-            .init(name: "abr", value: quality == .auto ? "1" : "0")
+            .init(name: "abr", value: quality == .auto ? "1" : "0"),
+            .init(name: "res_locked", value: quality == .auto ? "0" : "1")
         ]
         if let route { parts.queryItems?.append(.init(name: "route", value: route)) }
         if let rttMs { parts.queryItems?.append(.init(name: "rtt_ms", value: String(rttMs))) }

@@ -56,22 +56,43 @@ struct LANTarget {
         }
     }
 
-    /// The bridge rechecks physical network membership before probing any candidate.
+    // The bridge checks subnet membership and verifies the requested device or pairing.
+    private func fields(secret: String) -> [String: Any] {
+        var input: [String: Any] = ["ips": ips, "port": gatewayPort, "secret": secret]
+        input["device_id"] = deviceID
+        input["pairing_code"] = pairingCode
+        return input
+    }
+
     func prepare(secret: String, quality: Quality) async throws -> StreamPlan? {
         guard !ips.isEmpty else { return nil }
-        struct Probe: Decodable {
+        struct Response: Decodable {
             let reachable: Bool
             let plan: StreamPlan?
         }
-        var input: [String: Any] = ["ips": ips, "port": gatewayPort, "secret": secret, "quality": quality.rawValue]
-        input["device_id"] = deviceID
-        input["pairing_code"] = pairingCode
-        let result: Probe = try await Core.call("prepare_lan", input)
+        var input = fields(secret: secret)
+        input["quality"] = quality.rawValue
+        let result: Response = try await Core.call("prepare_lan", input)
         guard result.reachable else { return nil }
         guard let plan = result.plan, let ip = plan.targetIp, ips.contains(ip), plan.route == "lan" else {
             throw DeskError("局域网目标与请求不符")
         }
         return plan
+    }
+
+    func probe(secret: String) async throws -> SpeedProbe? {
+        guard !ips.isEmpty else { return nil }
+        struct Response: Decodable {
+            let reachable: Bool
+            let targetIp: String?
+            let probe: SpeedProbe?
+        }
+        let result: Response = try await Core.call("probe_lan", fields(secret: secret))
+        guard result.reachable else { return nil }
+        guard let probe = result.probe, let ip = result.targetIp, ips.contains(ip), probe.route == "lan" else {
+            throw DeskError("局域网目标与请求不符")
+        }
+        return probe
     }
 }
 
@@ -105,10 +126,10 @@ struct LANInvitation {
             "ip": ip, "port": port, "name": name, "device_id": deviceID
         ])
         let fields: [String: Any] = ["ip": ip, "port": port, "request_id": submission.requestId]
-        let deadline = ContinuousClock.now + .milliseconds(min(45_000, submission.expiresInMs))
+        let deadline = DispatchTime.now() + .milliseconds(max(0, min(45_000, submission.expiresInMs)))
         do {
-            while ContinuousClock.now < deadline {
-                try await Task.sleep(for: .milliseconds(800))
+            while DispatchTime.now() < deadline {
+                try await Task.sleep(nanoseconds: 800_000_000)
                 let decision: Decision = try await Core.call("lan_poll", fields)
                 try Task.checkCancellation()
                 switch decision.status {
