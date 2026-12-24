@@ -4,7 +4,7 @@
 <dict>
     <key>com.apple.security.application-groups</key>
     <array>
-        <string>group.men.xiaojiu.deskkite</string>
+        <string>group.com.hanson.steeddesk</string>
     </array>
     <key>com.apple.developer.networking.multicast</key>
     <true/>

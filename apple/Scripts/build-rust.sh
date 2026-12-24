@@ -19,6 +19,10 @@ done
 profile=debug
 if [[ "$CONFIGURATION" == Release ]]; then profile=release; fi
 export CARGO_TARGET_DIR="$SRCROOT/Rust/Mesh/target"
+# Cargo can reuse objects built with a newer iOS deployment target.
+if [[ "$PLATFORM_NAME" == iphone* ]]; then
+    CARGO_TARGET_DIR+="/ios-$IPHONEOS_DEPLOYMENT_TARGET"
+fi
 # Prevent the Xcode SDK's host C flags from leaking into Rust build scripts.
 unset CFLAGS CXXFLAGS CPPFLAGS LDFLAGS
 archives=()
@@ -40,6 +44,6 @@ done
 out="$DERIVED_FILE_DIR/libsteeddesk_mesh.a"
 if [[ ${#archives[@]} -gt 1 ]]; then
     xcrun lipo -create "${archives[@]}" -output "$out"
-elif [[ ! -f "$out" || "${archives[0]}" -nt "$out" ]]; then
+elif [[ ! -f "$out" || "${archives[0]}" -nt "$out" ]] || ! cmp -s "${archives[0]}" "$out"; then
     cp -f "${archives[0]}" "$out"
 fi
