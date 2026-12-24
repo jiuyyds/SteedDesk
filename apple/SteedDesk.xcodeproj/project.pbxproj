@@ -79,6 +79,13 @@
 		ED0103AA0000000000000002 /* LANPanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED0103AA0000000000000001 /* LANPanel.swift */; };
 		ED0103AA0000000000000003 /* LANPanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED0103AA0000000000000001 /* LANPanel.swift */; };
 		ED0104AA0000000000000004 /* LANHost.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED0104AA0000000000000001 /* LANHost.swift */; };
+		ED0201AA0000000000000002 /* QuickConnectHotkeys.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED0201AA0000000000000001 /* QuickConnectHotkeys.swift */; };
+		ED0202AA0000000000000002 /* AboutView.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED0202AA0000000000000001 /* AboutView.swift */; };
+		ED0202AA0000000000000003 /* AboutView.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED0202AA0000000000000001 /* AboutView.swift */; };
+		ED0203AA0000000000000002 /* Updates.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED0203AA0000000000000001 /* Updates.swift */; };
+		ED0203AA0000000000000003 /* Updates.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED0203AA0000000000000001 /* Updates.swift */; };
+		ED0204AA0000000000000002 /* Compatibility.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED0204AA0000000000000001 /* Compatibility.swift */; };
+		ED0204AA0000000000000003 /* Compatibility.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED0204AA0000000000000001 /* Compatibility.swift */; };
 		EEC0F0CB986C5C13E40510A7 /* icon.icns in Resources */ = {isa = PBXBuildFile; fileRef = C3904E246A84CA5DEE4F4560 /* icon.icns */; };
 		F1DB07B0470ED20440AB426F /* app-icon.png in Resources */ = {isa = PBXBuildFile; fileRef = 45E330CB1223F5B907CC2DE3 /* app-icon.png */; };
 		F2B2A493EC5F97393BA318F5 /* Core.swift in Sources */ = {isa = PBXBuildFile; fileRef = 64C4D4B174B5A93551B65896 /* Core.swift */; };
@@ -186,6 +193,10 @@
 		ED0102AA0000000000000001 /* LAN.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = LAN.swift; sourceTree = "<group>"; };
 		ED0103AA0000000000000001 /* LANPanel.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = LANPanel.swift; sourceTree = "<group>"; };
 		ED0104AA0000000000000001 /* LANHost.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = LANHost.swift; sourceTree = "<group>"; };
+		ED0201AA0000000000000001 /* QuickConnectHotkeys.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = QuickConnectHotkeys.swift; sourceTree = "<group>"; };
+		ED0202AA0000000000000001 /* AboutView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = AboutView.swift; sourceTree = "<group>"; };
+		ED0203AA0000000000000001 /* Updates.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = Updates.swift; sourceTree = "<group>"; };
+		ED0204AA0000000000000001 /* Compatibility.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = Compatibility.swift; sourceTree = "<group>"; };
 		F3D347E23EA68A0AE9209DB0 /* ViewerClipboard.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = ViewerClipboard.swift; sourceTree = "<group>"; };
 		FB5549646E77E4CA90817934 /* BroadcastVideo.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = BroadcastVideo.swift; sourceTree = "<group>"; };
 		FB5DD2A145DB45920A86B802 /* install-macos.sh */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.script.sh; path = "install-macos.sh"; sourceTree = "<group>"; };
@@ -321,6 +332,7 @@
 				C31A4BE67EA7E2214908161F /* Keychain.swift */,
 				ED0102AA0000000000000001 /* LAN.swift */,
 				7C0BA3CA316C22D6A33AB617 /* Mesh.swift */,
+				ED0203AA0000000000000001 /* Updates.swift */,
 			);
 			path = Services;
 			sourceTree = "<group>";
@@ -456,10 +468,13 @@
 			isa = PBXGroup;
 			children = (
 				BE9623AAA62666FAAACAF68C /* DevicesView.swift */,
+				ED0202AA0000000000000001 /* AboutView.swift */,
+				ED0204AA0000000000000001 /* Compatibility.swift */,
 				ED0103AA0000000000000001 /* LANPanel.swift */,
 				C801761C96B018B7CA258A7D /* LoginView.swift */,
 				60DC6B78E455BDE8C4C30AB4 /* PairingView.swift */,
 				C3A077B81BDB2D692B49A134 /* SharingView.swift */,
+				ED0201AA0000000000000001 /* QuickConnectHotkeys.swift */,
 			);
 			path = Views;
 			sourceTree = "<group>";
@@ -682,10 +697,13 @@
 				ED0102AA0000000000000002 /* LAN.swift in Sources */,
 				ED0103AA0000000000000002 /* LANPanel.swift in Sources */,
 				3F40C4E718CF8785F6267364 /* DevicesView.swift in Sources */,
+				ED0202AA0000000000000002 /* AboutView.swift in Sources */,
+				ED0204AA0000000000000002 /* Compatibility.swift in Sources */,
 				8E63A990B36BA354DFAFF31A /* Keychain.swift in Sources */,
 				5A3C0395F42BBDC62AEB9EE2 /* LoginView.swift in Sources */,
 				98084078D617CA6AD722D39C /* PairingView.swift in Sources */,
 				4D42915ECEA92E20258B8E98 /* Mesh.swift in Sources */,
+				ED0203AA0000000000000002 /* Updates.swift in Sources */,
 				2D4B4FCF03D843DFC393E26D /* RemoteViewer.swift in Sources */,
 				B5D287B30F284872B1541207 /* ClipboardChannel.swift in Sources */,
 				247AFE1DD3B4AC1AA2639F50 /* ViewerClipboard.swift in Sources */,
@@ -720,10 +738,13 @@
 				ED0102AA0000000000000003 /* LAN.swift in Sources */,
 				ED0103AA0000000000000003 /* LANPanel.swift in Sources */,
 				E349ABF9A588811114F66577 /* DevicesView.swift in Sources */,
+				ED0202AA0000000000000003 /* AboutView.swift in Sources */,
+				ED0204AA0000000000000003 /* Compatibility.swift in Sources */,
 				AFAFEEE4AA65754631C84751 /* Keychain.swift in Sources */,
 				418D5FBC966CD98EE94ACB8E /* LoginView.swift in Sources */,
 				A8BBD485B6B77FFAFCCEBD1A /* PairingView.swift in Sources */,
 				F3DFDA4A00B51926C4C273BE /* Mesh.swift in Sources */,
+				ED0203AA0000000000000003 /* Updates.swift in Sources */,
 				D218D44233A91F6F877BA709 /* RemoteViewer.swift in Sources */,
 				8E42AD14ECB9EE8CCEBCDEE3 /* ViewerClipboard.swift in Sources */,
 				18759E5396FB87EFDE16A41B /* ViewerInput.swift in Sources */,
@@ -741,6 +762,7 @@
 				ED0104AA0000000000000004 /* LANHost.swift in Sources */,
 				3EB2305D0CC2B0CFADF198C6 /* MacHost.swift in Sources */,
 				0964FE509173E430B1F1E740 /* SharingView.swift in Sources */,
+				ED0201AA0000000000000002 /* QuickConnectHotkeys.swift in Sources */,
 				9A6CC2323CEB29045AEC55A2 /* ViewerOCR.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
