@@ -3,9 +3,6 @@ import SwiftUI
 struct PairingView: View {
     @EnvironmentObject private var store: DeskStore
     @State private var code = ""
-    #if os(iOS)
-    @State private var showingShare = false
-    #endif
 
     var body: some View {
         ScrollView {
@@ -28,7 +25,7 @@ struct PairingView: View {
                         .textInputAutocapitalization(.characters)
                         .keyboardType(.asciiCapable)
                         #endif
-                        .onChange(of: code) { _, value in
+                        .onValueChange(of: code) { value in
                             code = String(value.filter { $0.isASCII && ($0.isLetter || $0.isNumber) }.prefix(6)).uppercased()
                         }
                         .onSubmit { if Pairing.normalize(code) != nil { join() } }
@@ -51,12 +48,11 @@ struct PairingView: View {
                     }.buttonStyle(.bordered).controlSize(.large).disabled(store.controlled)
                     #else
                     Divider()
-                    Button { showingShare = true } label: {
+                    Button { store.screenSharing = ScreenSharingSession(name: store.name) } label: {
                         Label("共享本机屏幕", systemImage: "rectangle.on.rectangle").frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.bordered).controlSize(.large)
-                    .sheet(isPresented: $showingShare) { ScreenSharingView(name: store.name) }
-                    Text("用六位配对码邀请另一台 iPhone 或 iPad 观看。对方无法操作本机。")
+                    Text("用六位配对码邀请对方临时观看。切换到其他 App 后仍会共享，对方无法操作本机。")
                         .font(.callout).foregroundStyle(.secondary)
                     #endif
                 }
@@ -73,7 +69,7 @@ struct PairingView: View {
             .frame(maxWidth: 520)
             .frame(maxWidth: .infinity)
         }
-        .scrollDismissesKeyboard(.interactively)
+        .dismissKeyboardOnScroll()
     }
 
     private func join() {
@@ -96,8 +92,7 @@ struct PairingView: View {
         HStack {
             Label("剩余时间", systemImage: "clock")
             Spacer()
-            Text(timerInterval: Date.distantPast...Date(timeIntervalSince1970: pair.expiresAt),
-                 countsDown: true).monospacedDigit().multilineTextAlignment(.trailing)
+            DeskCountdown(until: Date(timeIntervalSince1970: pair.expiresAt))
         }
         Button(role: .destructive) { store.endPairing() } label: {
             Label("断开并销毁配对码", systemImage: "xmark.circle").frame(maxWidth: .infinity)

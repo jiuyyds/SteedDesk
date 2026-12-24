@@ -12,6 +12,6 @@
         <string>RPBroadcastProcessModeSampleBuffer</string>
     </dict>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>用于向同一局域网内已配对的设备直接共享屏幕。</string>
+    <string>用于在局域网内向同账号设备或你邀请的临时协助设备共享屏幕。</string>
 </dict>
 </plist>

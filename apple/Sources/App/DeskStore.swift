@@ -69,7 +69,22 @@ final class DeskStore: ObservableObject {
     let host = MacHost()
     let hotkeys = QuickConnectHotkeys()
     @Published private(set) var controlled = false
+    private var accountBroadcasting: Bool { false }
     #else
+    // Only dismissing the root sheet revokes an invitation. Switching apps
+    // and rebuilding the compact / regular dashboard leave it running.
+    @Published var screenSharing = ScreenSharingSession.restored() {
+        didSet {
+            guard oldValue !== screenSharing else { return }
+            oldValue?.stop()
+            if oldValue?.accountDeviceID == deviceID {
+                // Rejoin after the capture owner releases our virtual address.
+                needsSharingSync = true
+                nextHeartbeat = .distantPast
+            }
+        }
+    }
+    private var accountBroadcasting: Bool { screenSharing?.accountDeviceID != nil }
     var controlled: Bool { false }
     #endif
 
@@ -147,6 +162,7 @@ final class DeskStore: ObservableObject {
                 self.activate(login)
                 self.setDevices(rows)
                 self.needsSharingSync = current.allowRemote
+                if self.accountBroadcasting { return }
                 try await self.joinAccountNetwork()
                 try await self.heartbeat()
             } catch let failure as DeskError where failure.status == 401 {
@@ -251,12 +267,13 @@ final class DeskStore: ObservableObject {
     }
 
     private func joinAccountNetwork() async throws {
+        guard !accountBroadcasting else { throw CancellationError() }
         let token = try await accessToken()
         let cidr: String = try Core.local("address", ["id": deviceID])
         let config: Bootstrap = try await Core.call("bootstrap", ["token": token])
-        guard account?.accessToken == token, pairing == nil else { throw CancellationError() }
+        guard account?.accessToken == token, pairing == nil, !accountBroadcasting else { throw CancellationError() }
         try await startNetwork(config.mesh, cidr, config.peers)
-        guard account?.accessToken == token, pairing == nil else { throw CancellationError() }
+        guard account?.accessToken == token, pairing == nil, !accountBroadcasting else { throw CancellationError() }
         bootstrap = config
         localIP = String(cidr.prefix { $0 != "/" })
     }
@@ -331,7 +348,7 @@ final class DeskStore: ObservableObject {
         let id = deviceID
         let allow = sharing
         var fields: [String: Any] = ["token": try await accessToken(), "id": id, "allow": allow]
-        guard id == deviceID else { return }
+        guard id == deviceID, !accountBroadcasting else { return }
         if let value {
             let trimmed = String(value.trimmingCharacters(in: .whitespacesAndNewlines).prefix(128))
             guard !trimmed.isEmpty else { throw DeskError("请输入设备名称") }
@@ -399,7 +416,7 @@ final class DeskStore: ObservableObject {
             if account?.accessToken == token, deviceID == id { await revoked() }
             return
         }
-        guard account?.accessToken == token, pairing == nil else { return }
+        guard account?.accessToken == token, pairing == nil, !accountBroadcasting else { return }
         nextHeartbeat = Date().addingTimeInterval(120)
         if needsSharingSync { try await update() }
     }
@@ -415,7 +432,7 @@ final class DeskStore: ObservableObject {
                     error = "登录已过期，请重新登录"
                 } else if let pair = pairing, activity == nil {
                     try await pollPairing(pair)
-                } else if pairing == nil, account != nil, activity == nil {
+                } else if pairing == nil, account != nil, activity == nil, !accountBroadcasting {
                     let due = Date() >= nextHeartbeat
                     if due {
                         nextHeartbeat = Date().addingTimeInterval(30)
@@ -733,6 +750,22 @@ final class DeskStore: ObservableObject {
     }
 
     #if os(iOS)
+    func shareAccountScreen() async throws {
+        guard screenSharing == nil, remote == nil, pairing == nil, !deviceID.isEmpty else { return }
+        // Allow time for the system picker and the first broadcast heartbeat.
+        let token = try await accessToken(minimumValidity: 420)
+        let id = deviceID
+        // ReplayKit can outlive the app. Only one mesh may own the account IP,
+        // and the capture process always runs it in P2P-only mode.
+        await mesh.stop()
+        bootstrap = nil
+        nextHeartbeat = .distantPast
+        try Task.checkCancellation()
+        guard id == deviceID, account?.accessToken == token else { return }
+        let credentials = BroadcastAccount(deviceID: id, accessToken: token)
+        screenSharing = ScreenSharingSession(name: name, account: credentials)
+    }
+
     func background() {
         if pairing != nil { endPairing() }
         else if remote != nil { disconnect() }
@@ -749,6 +782,8 @@ final class DeskStore: ObservableObject {
             nextHeartbeat = .distantPast
         }
         if sharing { Task { await mesh.setHosting(false) } }
+        #else
+        if accountBroadcasting { screenSharing = nil }
         #endif
         sharing = false
     }

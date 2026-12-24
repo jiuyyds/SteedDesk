@@ -37,7 +37,7 @@ run_suite ClientTests "${bridge[@]}" apple/Sources/Viewer/ViewerSocket.swift
 run_suite HotkeyTests "${bridge[@]}" apple/Sources/Viewer/ViewerSocket.swift apple/Sources/Views/QuickConnectHotkeys.swift
 run_suite UpdateTests "${bridge[@]}" apple/Sources/Viewer/ViewerSocket.swift apple/Sources/Services/Updates.swift
 run_suite ViewerTests apple/Sources/Viewer/*.swift
-run_suite BroadcastStateTests apple/Sources/Broadcast/BroadcastState.swift
+run_suite BroadcastStateTests apple/Sources/Broadcast/BroadcastState.swift apple/Sources/Broadcast/ScreenCapture.swift
 run_suite BroadcastVideoTests "${bridge[@]}" apple/Sources/Viewer/*.swift apple/Sources/Host/*.swift \
     apple/Sources/Broadcast/BroadcastVideo.swift
 for suite in HostTests ClipboardTests StreamingTests; do

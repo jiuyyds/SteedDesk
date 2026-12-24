@@ -1,6 +1,6 @@
 import ReplayKit
 
-/// iOS 17–26. ReplayKit serializes these callbacks on a private queue.
+/// iOS 15–26. ReplayKit serializes these callbacks on a private queue.
 final class SampleHandler: RPBroadcastSampleHandler {
     @MainActor private var host: BroadcastHost?
     @MainActor private var control: Task<Void, Never>?
@@ -15,7 +15,14 @@ final class SampleHandler: RPBroadcastSampleHandler {
     override func broadcastStarted(withSetupInfo setupInfo: [String: NSObject]?) {
         sync {
             guard let bridge = BroadcastBridge.shared, let request = bridge.pending() else {
-                finishBroadcastWithError(HostError("请先打开 SteedDesk 的「临时协助」并选择「共享本机屏幕」"))
+                finishBroadcastWithError(HostError("请先在 SteedDesk 中选择「共享本机屏幕」"))
+                return
+            }
+            let account: BroadcastAccount?
+            do { account = try bridge.takeAccount(for: request) }
+            catch {
+                _ = bridge.publish(.ended(error.localizedDescription), for: request)
+                finishBroadcastWithError(error)
                 return
             }
             let host = BroadcastHost()
@@ -33,11 +40,11 @@ final class SampleHandler: RPBroadcastSampleHandler {
                     }
                 }
             }
-            host.start(name: request.name)
+            host.start(name: request.name, account: account)
             control = Task { [weak host] in
                 var ticks = 0
                 while !Task.isCancelled {
-                    do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+                    do { try await Task.sleep(nanoseconds: 250_000_000) } catch { return }
                     guard let host else { return }
                     ticks += 1
                     guard bridge.isCurrent(request),

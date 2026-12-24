@@ -109,6 +109,7 @@ private struct DeskRoot: View {
             Button("好") { store.error = nil }
         } message: { Text(store.error ?? "") }
         #if os(iOS)
+        .sheet(item: $store.screenSharing) { ScreenSharingView(session: $0) }
         .onValueChange(of: phase) { new in
             if new == .background { store.background() }
         }

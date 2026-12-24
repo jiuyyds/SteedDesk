@@ -47,6 +47,12 @@ struct DevicesView: View {
                 }
                 #if os(macOS)
                 SharingControl()
+                #else
+                Button {
+                    store.perform("正在准备屏幕共享") { try await store.shareAccountScreen() }
+                } label: {
+                    Label("共享本机屏幕", systemImage: "rectangle.on.rectangle").frame(maxWidth: .infinity)
+                }.buttonStyle(.bordered).controlSize(.large)
                 #endif
                 Divider()
                 HStack {
