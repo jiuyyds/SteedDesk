@@ -24,6 +24,12 @@ pub enum ControlCommand {
     SetPrivacyScreen {
         enabled: bool,
     },
+    QueryTextFocus {
+        id: u32,
+    },
+    QueryPointerPosition {
+        id: u32,
+    },
     Config(StreamConfig),
 }
 
@@ -61,6 +67,18 @@ pub enum ServerMessage {
     },
     Error {
         message: String,
+    },
+    TextFocus {
+        id: u32,
+        editable: bool,
+    },
+    /// Physical pixels relative to the captured display's top-left corner.
+    PointerPosition {
+        id: u32,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
     },
     PrivacyScreenState {
         active: bool,
@@ -223,6 +241,9 @@ mod tests {
             json!({"type":"telemetry","actual_kbps":1203,"target_kbps":1600,
                 "rtt_ms":28,"codec":"HEVC","encoder":"MFT","fps":30}),
             json!({"type":"error","message":"disconnected"}),
+            json!({"type":"text_focus","id":42,"editable":true}),
+            json!({"type":"text_focus","id":43,"editable":false}),
+            json!({"type":"pointer_position","id":42,"x":1919,"y":0,"width":1920,"height":1080}),
             json!({"type":"privacy_screen_state","active":true,"reason":"enabled"}),
             json!({"type":"privacy_screen_state","active":false,"reason":"error","message":"failed"}),
         ] {
@@ -235,6 +256,8 @@ mod tests {
             json!({"type":"request_keyframe"}),
             json!({"type":"fallback_h264"}),
             json!({"type":"set_privacy_screen","enabled":true}),
+            json!({"type":"query_text_focus","id":4294967295u32}),
+            json!({"type":"query_pointer_position","id":4294967295u32}),
             json!({"type":"config","auto_abr":false}),
             json!({"type":"config","max_width":0,"max_height":0,"bitrate_kbps":6000,
                 "fps":60,"auto_abr":true,"user_res_locked":false}),
@@ -244,6 +267,10 @@ mod tests {
         }
         assert!(serde_json::from_value::<ControlCommand>(json!({
             "type":"config","max_width":-1
+        }))
+        .is_err());
+        assert!(serde_json::from_value::<ControlCommand>(json!({
+            "type":"query_text_focus","id":4294967296u64
         }))
         .is_err());
     }

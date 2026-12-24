@@ -5,3 +5,4 @@ pub mod input;
 pub mod privacy;
 pub mod server;
 pub mod terminal;
+mod text_focus;

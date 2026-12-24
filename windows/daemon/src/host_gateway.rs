@@ -813,6 +813,7 @@ mod tests {
         Arc::new(RwLock::new(DaemonState {
             api: ApiClient::default(),
             session: None,
+            pending_auth: None,
             access_token: None,
             virtual_ip: None,
             local_machine_id: "lan-test-host".to_string(),

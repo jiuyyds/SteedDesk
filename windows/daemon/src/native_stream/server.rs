@@ -37,6 +37,7 @@ use crate::native_stream::encoder::H264Encoder;
 use crate::native_stream::input::InputDispatcher;
 use crate::native_stream::privacy::{PrivacyCurtainHandle, PrivacyStateEvent};
 use crate::native_stream::terminal::run_terminal_session;
+use crate::native_stream::text_focus;
 
 struct HighResTimerGuard;
 
@@ -612,8 +613,15 @@ async fn handle_stream_client(
     let input_dispatcher = if view_only {
         None
     } else {
-        Some(InputDispatcher::start())
+        let pointer_tx = ctrl_out_tx.clone();
+        Some(InputDispatcher::start(move |position| {
+            let _ = pointer_tx.try_send(OutboundMsg::Text(position));
+        }))
     };
+    let focus_tx = ctrl_out_tx.clone();
+    let focus_queries = text_focus::start(view_only, text_focus::detect, move |id, editable| {
+        let _ = focus_tx.try_send(OutboundMsg::Text(ServerMessage::TextFocus { id, editable }));
+    });
 
     loop {
         tokio::select! {
@@ -646,6 +654,16 @@ async fn handle_stream_client(
                                 ControlCommand::FallbackH264 => {
                                     if cfg.prefer_hevc.swap(false, Ordering::SeqCst) {
                                         cfg.reinit_needed.store(true, Ordering::SeqCst);
+                                    }
+                                }
+                                ControlCommand::QueryTextFocus { id } => {
+                                    if let Some(queries) = &focus_queries {
+                                        let _ = queries.send(id);
+                                    }
+                                }
+                                ControlCommand::QueryPointerPosition { id } => {
+                                    if let Some(dispatcher) = &input_dispatcher {
+                                        dispatcher.query_pointer_position(id, capture_rect.load());
                                     }
                                 }
                                 ControlCommand::SetPrivacyScreen { enabled } => {
@@ -736,6 +754,7 @@ async fn handle_stream_client(
     }
 
     stop_flag.store(true, Ordering::SeqCst);
+    drop(focus_queries);
     stop_active_audio(&active_audio);
     drop(privacy_curtain);
     // Abort send_task BEFORE joining capture_thread so dropping rx immediately unblocks any blocking_send.

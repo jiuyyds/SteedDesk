@@ -2,7 +2,8 @@ use std::ffi::c_void;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use freedesk_core::protocol::{parse_input_packet, InputCommand};
+use freedesk_core::protocol::{parse_input_packet, InputCommand, ServerMessage};
+use windows::Win32::Foundation::POINT;
 use windows::Win32::System::StationsAndDesktops::{
     CloseDesktop, GetThreadDesktop, GetUserObjectInformationW, OpenInputDesktop, SetThreadDesktop,
     DESKTOP_ACCESS_FLAGS, DESKTOP_CONTROL_FLAGS, HDESK, UOI_NAME,
@@ -17,8 +18,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetSystemMetrics, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    GetPhysicalCursorPos, GetSystemMetrics, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
 
 use crate::native_stream::capture::CaptureRect;
@@ -103,25 +104,41 @@ fn send_inputs_with_desktop_retry(inputs: &[INPUT]) {
     }
 }
 
+enum InputRequest {
+    Packet(Vec<u8>, CaptureRect),
+    PointerPosition(u32, CaptureRect),
+}
+
 /// Dedicated OS thread for input injection so `SetThreadDesktop(OpenInputDesktop)` can switch
 /// seamlessly between `WinSta0\Default` and `WinSta0\Winlogon` without mutating Tokio workers.
 pub struct InputDispatcher {
-    tx: Option<mpsc::Sender<(Vec<u8>, CaptureRect)>>,
+    tx: Option<mpsc::Sender<InputRequest>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl InputDispatcher {
-    pub fn start() -> Self {
-        let (tx, rx) = mpsc::channel::<(Vec<u8>, CaptureRect)>();
+    pub fn start(reply: impl Fn(ServerMessage) + Send + 'static) -> Self {
+        let (tx, rx) = mpsc::channel();
         let thread = std::thread::spawn(move || {
             sync_thread_to_input_desktop(true);
             let mut last_sync = Instant::now();
-            while let Ok((pkt, rect)) = rx.recv() {
+            while let Ok(request) = rx.recv() {
                 if last_sync.elapsed() >= Duration::from_millis(120) {
                     sync_thread_to_input_desktop(false);
                     last_sync = Instant::now();
                 }
-                handle_input_packet(&pkt, rect);
+                match request {
+                    InputRequest::Packet(pkt, rect) => handle_input_packet(&pkt, rect),
+                    // Read on the same desktop, after any previously queued mouse events.
+                    InputRequest::PointerPosition(id, rect) => {
+                        let mut point = POINT::default();
+                        if unsafe { GetPhysicalCursorPos(&mut point) }.is_ok() {
+                            if let Some(position) = pointer_position(id, point, rect) {
+                                reply(position);
+                            }
+                        }
+                    }
+                }
             }
         });
         Self {
@@ -132,7 +149,13 @@ impl InputDispatcher {
 
     pub fn dispatch(&self, data: &[u8], capture_rect: CaptureRect) {
         if let Some(ref tx) = self.tx {
-            let _ = tx.send((data.to_vec(), capture_rect));
+            let _ = tx.send(InputRequest::Packet(data.to_vec(), capture_rect));
+        }
+    }
+
+    pub fn query_pointer_position(&self, id: u32, capture_rect: CaptureRect) {
+        if let Some(ref tx) = self.tx {
+            let _ = tx.send(InputRequest::PointerPosition(id, capture_rect));
         }
     }
 }
@@ -144,6 +167,19 @@ impl Drop for InputDispatcher {
             let _ = handle.join();
         }
     }
+}
+
+fn pointer_position(id: u32, point: POINT, rect: CaptureRect) -> Option<ServerMessage> {
+    if !rect.is_valid() {
+        return None;
+    }
+    Some(ServerMessage::PointerPosition {
+        id,
+        x: point.x.saturating_sub(rect.left).clamp(0, rect.width - 1) as u32,
+        y: point.y.saturating_sub(rect.top).clamp(0, rect.height - 1) as u32,
+        width: rect.width as u32,
+        height: rect.height as u32,
+    })
 }
 
 fn to_abs_coord(norm: f32) -> i32 {
@@ -385,6 +421,36 @@ fn send_key(vk: u16, down: bool, extended: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pointer_position_uses_capture_origin_and_clamps_to_visible_pixels() {
+        let rect = CaptureRect {
+            left: -1920,
+            top: 50,
+            width: 1920,
+            height: 1080,
+        };
+        for (x, y, expected_x, expected_y) in [
+            (-1440, 150, 480, 100),
+            (-2000, 1400, 0, 1079),
+            (300, -200, 1919, 0),
+        ] {
+            assert_eq!(
+                pointer_position(42, POINT { x, y }, rect),
+                Some(ServerMessage::PointerPosition {
+                    id: 42,
+                    x: expected_x,
+                    y: expected_y,
+                    width: 1920,
+                    height: 1080,
+                })
+            );
+        }
+        assert_eq!(
+            pointer_position(42, POINT::default(), CaptureRect::default()),
+            None
+        );
+    }
 
     #[test]
     fn unicode_input_pairs_each_utf16_unit_with_a_key_release() {
