@@ -92,16 +92,15 @@ final class ViewerSession: ObservableObject {
     var onInputReleased: (() -> Void)?
     #endif
     private var pointerQueryID: UInt32 = 0
-    private var pendingPointerQuery: UInt32?
+    private var pointerQuery: (id: UInt32, following: Bool)?
+    private var resumePointer: Task<Void, Never>?
     private var localCursor = false
     private var cursorInVideo = true
     private var pointerKnown = false
     var showsLocalPointer: Bool { canControl && localCursor && !cursorInVideo && pointerKnown }
     var onPointerChanged: (() -> Void)?
     private(set) var position = CGPoint(x: 0.5, y: 0.5) {
-        // Once input advances the pointer, an earlier host sample is stale.
         didSet {
-            pendingPointerQuery = nil
             guard localCursor && !cursorInVideo else { return }
             pointerKnown = true
             onPointerChanged?()
@@ -203,7 +202,9 @@ final class ViewerSession: ObservableObject {
                 self.frames = 0
                 self.incomingFrames = 0
                 self.incomingBytes = 0
-                if self.localCursor && !self.cursorInVideo && now - self.lastMove > 0.6 {
+                // Older hosts answer once and ignore the request to follow movement.
+                if self.localCursor && !self.cursorInVideo && self.pointerQuery?.following != true
+                    && now - self.lastMove > 0.6 {
                     self.requestPointerPosition()
                 }
                 if let socket = self.commandSocket {
@@ -307,6 +308,7 @@ final class ViewerSession: ObservableObject {
         timer?.cancel()
         timer = nil
         releaseInput()
+        cancelPointerQuery()
         setKeyboard(false)
         localCursor = false
         cursorInVideo = true
@@ -411,10 +413,12 @@ final class ViewerSession: ObservableObject {
             guard localCursor, let included = info["cursor_in_video"] as? Bool else { return }
             setCursorInVideo(included)
         case "pointer_position":
-            guard canControl, let pendingPointerQuery, info["id"] as? UInt32 == pendingPointerQuery,
+            guard canControl, let id = info["id"] as? UInt32, id == pointerQuery?.id,
                   let x = info["x"] as? CGFloat, let y = info["y"] as? CGFloat,
                   let width = info["width"] as? CGFloat, let height = info["height"] as? CGFloat,
                   width > 0, height > 0, x >= 0, x < width, y >= 0, y < height else { return }
+            let following = localCursor && !cursorInVideo && info["follow"] as? Bool == true
+            pointerQuery = following ? (id, true) : nil
             position = CGPoint(x: x / width, y: y / height)
         case "text_focus":
             guard canControl, let pendingFocus, info["id"] as? UInt32 == pendingFocus.id,
@@ -624,6 +628,7 @@ final class ViewerSession: ObservableObject {
 
     private func setCursorInVideo(_ included: Bool) {
         guard cursorInVideo != included else { return }
+        cancelPointerQuery()
         cursorInVideo = included
         pointerKnown = false
         onPointerChanged?()
@@ -633,14 +638,45 @@ final class ViewerSession: ObservableObject {
     func requestPointerPosition() {
         // Older hosts ignore this request. Keep the last known position until a matching reply.
         guard canControl, buttons.isEmpty, pendingMove == nil else { return }
+        cancelPointerQuery()
         pointerQueryID &+= 1
-        pendingPointerQuery = pointerQueryID
-        commandSocket?.send(["type": "query_pointer_position", "id": pointerQueryID])
+        pointerQuery = (pointerQueryID, false)
+        var message: [String: Any] = ["type": "query_pointer_position", "id": pointerQueryID]
+        if localCursor && !cursorInVideo { message["follow"] = true }
+        commandSocket?.send(message)
+    }
+
+    private func cancelPointerQuery() {
+        pointerQuery = nil
+        resumePointer?.cancel()
+        resumePointer = nil
+    }
+
+    private func setLocalPosition(_ point: CGPoint) {
+        // Invalidate even in-flight samples immediately. Resume with a new ID
+        // once the last gesture has reached the host on the ordered control socket.
+        pointerQuery = nil
+        position = point
+        resumePointerWhenIdle()
+    }
+
+    private func resumePointerWhenIdle() {
+        guard localCursor, !cursorInVideo, buttons.isEmpty, resumePointer == nil else { return }
+        resumePointer = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(nanoseconds: 100_000_000) } catch { return }
+                guard let self, !Task.isCancelled else { return }
+                if CACurrentMediaTime() - self.lastMove < 0.1 || self.pendingMove != nil { continue }
+                self.resumePointer = nil
+                self.requestPointerPosition()
+                return
+            }
+        }
     }
 
     func move(_ point: CGPoint, force: Bool = false) {
         guard canControl else { return }
-        position = point
+        setLocalPosition(point)
         let delay = 0.008 - (CACurrentMediaTime() - lastMove)
         guard !force, delay > 0 else { return sendPosition() }
         // Keep just the latest sample, including when the pointer stops between ticks.
@@ -672,7 +708,7 @@ final class ViewerSession: ObservableObject {
         if down { sendKeys(keyboard.forwardCommands()) }
         #endif
         lastMove = CACurrentMediaTime()
-        position = point
+        setLocalPosition(point)
         commandSocket?.send(ViewerInput.button(button, down: down, at: point))
     }
 
@@ -687,13 +723,16 @@ final class ViewerSession: ObservableObject {
 
     func releaseInput() {
         pendingFocus = nil
-        pendingPointerQuery = nil
+        // Showing the keyboard also releases input. Keep an established
+        // subscription, but discard any stale one-shot response.
+        if pointerQuery?.following != true { pointerQuery = nil }
         pendingMove?.cancel()
         pendingMove = nil
         guard !viewOnly else { return }
         sendKeys(keyboard.releaseAll())
         for button in buttons { commandSocket?.send(ViewerInput.button(button, down: false, at: position)) }
         buttons.removeAll()
+        if pointerQuery == nil { resumePointerWhenIdle() }
         #if os(iOS)
         onInputReleased?()
         #endif

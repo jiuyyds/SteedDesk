@@ -99,6 +99,7 @@ struct HostOptions: Equatable {
 struct HostCommand: Decodable {
     let type: String
     let id: UInt32?
+    let follow: Bool?
     let ts_ms: UInt64?
     let ts_us: UInt64?
     let decode_queue: UInt32?

@@ -494,7 +494,7 @@ final class HostServer {
         }
     }
 
-    func sendJSON(_ message: [String: Any]) {
+    func sendJSON(_ message: [String: Any], completion: (@MainActor @Sendable () -> Void)? = nil) {
         guard let stream else { return }
         var payload = message
         let type = message["type"] as? String
@@ -508,7 +508,7 @@ final class HostServer {
         }
         guard let data = try? JSONSerialization.data(withJSONObject: payload) else { return }
         let target = type == "hello" || type == "error" ? stream : (control ?? stream)
-        send(data, to: target, opcode: 1)
+        send(data, to: target, opcode: 1, completion: completion)
     }
 
     func sendVideo(_ data: Data, completion: @escaping @MainActor @Sendable () -> Void) {

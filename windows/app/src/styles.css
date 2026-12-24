@@ -1607,6 +1607,18 @@ body.controlled-notice-mode #root {
   object-fit: contain;
 }
 
+.viewer-host-pointer {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 1;
+  pointer-events: none;
+}
+
+.viewer-host-pointer:not([hidden]) + .viewer-canvas {
+  cursor: none;
+}
+
 .viewer-game-toast {
   position: absolute;
   top: 18px;

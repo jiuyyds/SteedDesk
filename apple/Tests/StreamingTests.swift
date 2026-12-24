@@ -8,6 +8,7 @@ import Network
 struct StreamingTests {
     @MainActor static func main() async throws {
         try await heartbeatDuringRendering()
+        try await hostPointerMotion()
         let secret = "test+authentication&key="
         let hostBoard = NSPasteboard.withUniqueName()
         let viewerBoard = NSPasteboard.withUniqueName()
@@ -189,6 +190,55 @@ struct StreamingTests {
         precondition(!cancelled.connected && cancelled.failure == nil)
         try await screenShare(video: video, board: viewerBoard)
         print("Streaming tests passed")
+    }
+
+    // Simulate a local-cursor LAN session over loopback with a static desktop.
+    @MainActor private static func hostPointerMotion() async throws {
+        let server = try HostServer(address: "127.0.0.1", secret: "test", hostname: "Mac")
+        try await server.start()
+        defer { server.stop() }
+        let url = URL(string: "ws://127.0.0.1:\(server.streamPort)/stream?secret=test")!
+        let viewer = ViewerSession(url: url)
+        defer { viewer.stop() }
+        let area = CGRect(x: -1000, y: 100, width: 1000, height: 500)
+        var cursor = CGPoint(x: -900, y: 225)
+        let updates = HostPointerUpdates()
+        defer { updates.stop() }
+        var samples = [CGPoint]()
+        var queries = 0
+        var inputs = [Data]()
+        server.onInput = { inputs.append($0) }
+        server.onConnect = { [weak server] _, _ in
+            server?.sendJSON(["type": "hello", "platform": "macos", "clipboard_enabled": false,
+                              "local_cursor": true, "cursor_in_video": false])
+        }
+        server.onCommand = { [weak server] command in
+            guard let server, command.type == "query_pointer_position" else { return }
+            queries += 1
+            updates.query(command, canFollow: true, server: server) { (cursor, area) }
+        }
+        viewer.onPointerChanged = { [weak viewer] in
+            if let viewer, viewer.showsLocalPointer { samples.append(viewer.position) }
+        }
+        viewer.connect()
+        for _ in 0..<100 where samples.isEmpty { try await Task.sleep(for: .milliseconds(20)) }
+        precondition(viewer.hasSeparateControl && samples == [CGPoint(x: 0.1, y: 0.25)])
+        for x in [200, 400, 800] {
+            cursor.x = CGFloat(x - 1000)
+            let expected = CGPoint(x: CGFloat(x) / 1000, y: 0.25)
+            for _ in 0..<40 where samples.last != expected { try await Task.sleep(for: .milliseconds(10)) }
+            precondition(samples.last == expected, "Mac movement must reach the viewer between telemetry ticks")
+        }
+        try await Task.sleep(for: .milliseconds(80))
+        precondition(queries == 1 && samples.count == 4 && inputs.isEmpty,
+                     "Only send changed coordinates, without polling or echoing input")
+        viewer.button(0, down: true, at: .zero)
+        cursor.x = -500
+        try await Task.sleep(for: .milliseconds(200))
+        precondition(viewer.position == .zero && queries == 1, "Host samples must not interrupt a local drag")
+        viewer.button(0, down: false, at: .zero)
+        for _ in 0..<50 where viewer.position.x != 0.5 { try await Task.sleep(for: .milliseconds(10)) }
+        precondition(viewer.position.x == 0.5 && queries == 2, "Resume following after release, even on a still desktop")
     }
 
     private static func socketListener() throws -> NWListener {

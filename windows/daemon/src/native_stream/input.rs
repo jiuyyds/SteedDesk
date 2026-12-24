@@ -105,8 +105,28 @@ fn send_inputs_with_desktop_retry(inputs: &[INPUT]) {
 }
 
 enum InputRequest {
-    Packet(Vec<u8>, CaptureRect),
-    PointerPosition(u32, CaptureRect),
+    Packet(InputCommand, CaptureRect),
+    PointerPosition { id: u32, follow: bool },
+}
+
+// Use a deadline so key repeats and wheel events cannot starve the cursor.
+// An idle dispatcher without a subscription sleeps until the next command.
+fn next_request(
+    rx: &mpsc::Receiver<InputRequest>,
+    subscription: Option<(u32, Instant)>,
+) -> Option<InputRequest> {
+    let Some((id, deadline)) = subscription else {
+        return rx.recv().ok();
+    };
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if !remaining.is_zero() {
+        match rx.recv_timeout(remaining) {
+            Ok(request) => return Some(request),
+            Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    }
+    Some(InputRequest::PointerPosition { id, follow: true })
 }
 
 /// Dedicated OS thread for input injection so `SetThreadDesktop(OpenInputDesktop)` can switch
@@ -117,26 +137,44 @@ pub struct InputDispatcher {
 }
 
 impl InputDispatcher {
-    pub fn start(reply: impl Fn(ServerMessage) + Send + 'static) -> Self {
+    pub fn start(
+        capture_rect: impl Fn() -> CaptureRect + Send + 'static,
+        reply: impl Fn(ServerMessage) + Send + 'static,
+    ) -> Self {
         let (tx, rx) = mpsc::channel();
         let thread = std::thread::spawn(move || {
             sync_thread_to_input_desktop(true);
             let mut last_sync = Instant::now();
-            while let Ok(request) = rx.recv() {
+            let mut subscription = None;
+            while let Some(request) = next_request(&rx, subscription) {
                 if last_sync.elapsed() >= Duration::from_millis(120) {
                     sync_thread_to_input_desktop(false);
                     last_sync = Instant::now();
                 }
                 match request {
-                    InputRequest::Packet(pkt, rect) => handle_input_packet(&pkt, rect),
-                    // Read on the same desktop, after any previously queued mouse events.
-                    InputRequest::PointerPosition(id, rect) => {
+                    InputRequest::Packet(cmd, rect) => {
+                        if matches!(
+                            cmd,
+                            InputCommand::MouseMove { .. }
+                                | InputCommand::MouseButton { .. }
+                                | InputCommand::MouseMoveRelative { .. }
+                                | InputCommand::MouseButtonRelative { .. }
+                        ) {
+                            subscription = None;
+                        }
+                        inject_input(cmd, rect);
+                    }
+                    InputRequest::PointerPosition { id, follow } => {
+                        // Read after preceding input and use the current monitor bounds.
                         let mut point = POINT::default();
                         if unsafe { GetPhysicalCursorPos(&mut point) }.is_ok() {
-                            if let Some(position) = pointer_position(id, point, rect) {
+                            if let Some(position) = pointer_position(id, follow, point, capture_rect()) {
                                 reply(position);
                             }
                         }
+                        subscription = follow.then(|| {
+                            (id, Instant::now() + Duration::from_nanos(1_000_000_000 / 60))
+                        });
                     }
                 }
             }
@@ -148,14 +186,14 @@ impl InputDispatcher {
     }
 
     pub fn dispatch(&self, data: &[u8], capture_rect: CaptureRect) {
-        if let Some(ref tx) = self.tx {
-            let _ = tx.send(InputRequest::Packet(data.to_vec(), capture_rect));
+        if let (Some(tx), Some(cmd)) = (&self.tx, parse_input_packet(data)) {
+            let _ = tx.send(InputRequest::Packet(cmd, capture_rect));
         }
     }
 
-    pub fn query_pointer_position(&self, id: u32, capture_rect: CaptureRect) {
+    pub fn query_pointer_position(&self, id: u32, follow: bool) {
         if let Some(ref tx) = self.tx {
-            let _ = tx.send(InputRequest::PointerPosition(id, capture_rect));
+            let _ = tx.send(InputRequest::PointerPosition { id, follow });
         }
     }
 }
@@ -169,12 +207,13 @@ impl Drop for InputDispatcher {
     }
 }
 
-fn pointer_position(id: u32, point: POINT, rect: CaptureRect) -> Option<ServerMessage> {
+fn pointer_position(id: u32, follow: bool, point: POINT, rect: CaptureRect) -> Option<ServerMessage> {
     if !rect.is_valid() {
         return None;
     }
     Some(ServerMessage::PointerPosition {
         id,
+        follow,
         x: point.x.saturating_sub(rect.left).clamp(0, rect.width - 1) as u32,
         y: point.y.saturating_sub(rect.top).clamp(0, rect.height - 1) as u32,
         width: rect.width as u32,
@@ -246,13 +285,6 @@ fn resolve_abs_mouse_coords(norm_x: f32, norm_y: f32, capture_rect: CaptureRect)
     };
     let virt = query_virtual_desktop_rect();
     map_norm_to_virtual_desk(norm_x, norm_y, cap, virt)
-}
-
-pub fn handle_input_packet(buf: &[u8], capture_rect: CaptureRect) {
-    let Some(cmd) = parse_input_packet(buf) else {
-        return;
-    };
-    inject_input(cmd, capture_rect);
 }
 
 fn mouse_button_flag_and_data(
@@ -423,6 +455,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pointer_deadline_does_not_wait_for_a_quiet_input_queue() {
+        let (tx, rx) = mpsc::channel();
+        tx.send(InputRequest::Packet(
+            InputCommand::MouseWheel { delta_x: 0, delta_y: 120 },
+            CaptureRect::default(),
+        )).unwrap();
+        assert!(matches!(
+            next_request(&rx, Some((42, Instant::now()))),
+            Some(InputRequest::PointerPosition { id: 42, follow: true })
+        ));
+        assert!(matches!(
+            next_request(&rx, Some((42, Instant::now() + Duration::from_secs(1)))),
+            Some(InputRequest::Packet(InputCommand::MouseWheel { .. }, _))
+        ));
+        drop(tx);
+        assert!(next_request(&rx, Some((42, Instant::now() + Duration::from_secs(1)))).is_none());
+    }
+
+    #[test]
     fn pointer_position_uses_capture_origin_and_clamps_to_visible_pixels() {
         let rect = CaptureRect {
             left: -1920,
@@ -436,9 +487,10 @@ mod tests {
             (300, -200, 1919, 0),
         ] {
             assert_eq!(
-                pointer_position(42, POINT { x, y }, rect),
+                pointer_position(42, true, POINT { x, y }, rect),
                 Some(ServerMessage::PointerPosition {
                     id: 42,
+                    follow: true,
                     x: expected_x,
                     y: expected_y,
                     width: 1920,
@@ -447,7 +499,7 @@ mod tests {
             );
         }
         assert_eq!(
-            pointer_position(42, POINT::default(), CaptureRect::default()),
+            pointer_position(42, false, POINT::default(), CaptureRect::default()),
             None
         );
     }

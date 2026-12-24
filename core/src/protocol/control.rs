@@ -29,6 +29,9 @@ pub enum ControlCommand {
     },
     QueryPointerPosition {
         id: u32,
+        /// Opt in to updates with this ID until the next pointer input or query.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        follow: bool,
     },
     Config(StreamConfig),
 }
@@ -75,6 +78,8 @@ pub enum ServerMessage {
     /// Physical pixels relative to the captured display's top-left corner.
     PointerPosition {
         id: u32,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        follow: bool,
         x: u32,
         y: u32,
         width: u32,
@@ -101,6 +106,10 @@ pub struct HelloPayload {
     pub codec_family: VideoCodec,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub supports_text_input: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local_cursor: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor_in_video: Option<bool>,
 }
 
 pub fn clamp_fps(fps: u32) -> u32 {
@@ -117,6 +126,7 @@ pub struct StreamOptions {
     pub prefer_hevc: bool,
     pub auto_abr: bool,
     pub view_only: bool,
+    pub local_cursor: bool,
     pub res_locked: Option<bool>,
 }
 
@@ -128,6 +138,9 @@ impl StreamOptions {
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(fallback)
         };
+        let view_only = params
+            .get("view_only")
+            .is_some_and(|s| s == "1" || s.eq_ignore_ascii_case("true"));
         Self {
             max_width: clamp_max_width(number("width", 0)),
             max_height: clamp_max_height(number("height", 0)),
@@ -140,10 +153,8 @@ impl StreamOptions {
                 .get("abr")
                 .map(|s| s != "0" && !s.eq_ignore_ascii_case("false"))
                 .unwrap_or(true),
-            view_only: params
-                .get("view_only")
-                .map(|s| s == "1" || s.eq_ignore_ascii_case("true"))
-                .unwrap_or(false),
+            view_only,
+            local_cursor: !view_only && params.get("local_cursor").is_some_and(|s| s == "1"),
             res_locked: params.get("res_locked").map(|s| {
                 s == "1" || s.eq_ignore_ascii_case("true")
             }),
@@ -222,6 +233,8 @@ mod tests {
             codec: "avc1.4D0028".into(),
             codec_family: VideoCodec::H264,
             supports_text_input: false,
+            local_cursor: false,
+            cursor_in_video: None,
         });
         assert_eq!(serde_json::to_value(&hello).unwrap(), json);
         assert_eq!(
@@ -230,6 +243,8 @@ mod tests {
         );
         let mut upgraded = json;
         upgraded["supports_text_input"] = json!(true);
+        upgraded["local_cursor"] = json!(true);
+        upgraded["cursor_in_video"] = json!(false);
         let message: ServerMessage = serde_json::from_value(upgraded.clone()).unwrap();
         assert_eq!(serde_json::to_value(message).unwrap(), upgraded);
     }
@@ -244,6 +259,7 @@ mod tests {
             json!({"type":"text_focus","id":42,"editable":true}),
             json!({"type":"text_focus","id":43,"editable":false}),
             json!({"type":"pointer_position","id":42,"x":1919,"y":0,"width":1920,"height":1080}),
+            json!({"type":"pointer_position","id":43,"follow":true,"x":50,"y":30,"width":1920,"height":1080}),
             json!({"type":"privacy_screen_state","active":true,"reason":"enabled"}),
             json!({"type":"privacy_screen_state","active":false,"reason":"error","message":"failed"}),
         ] {
@@ -258,6 +274,7 @@ mod tests {
             json!({"type":"set_privacy_screen","enabled":true}),
             json!({"type":"query_text_focus","id":4294967295u32}),
             json!({"type":"query_pointer_position","id":4294967295u32}),
+            json!({"type":"query_pointer_position","id":43,"follow":true}),
             json!({"type":"config","auto_abr":false}),
             json!({"type":"config","max_width":0,"max_height":0,"bitrate_kbps":6000,
                 "fps":60,"auto_abr":true,"user_res_locked":false}),
@@ -302,6 +319,15 @@ mod tests {
         assert!(!options.user_res_locked());
         assert!(!options.prefer_hevc);
         assert!(!options.view_only);
+    }
+
+    #[test]
+    fn local_cursor_requires_an_opted_in_controller() {
+        let options = |query| StreamOptions::from_query(&parse_query_params(query));
+        assert!(options("local_cursor=1").local_cursor);
+        assert!(!options("view_only=1&local_cursor=1").local_cursor);
+        assert!(!options("view_only=TRUE&local_cursor=1").local_cursor);
+        assert!(!options("").local_cursor);
     }
 
     #[test]

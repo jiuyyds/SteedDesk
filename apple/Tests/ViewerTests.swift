@@ -17,6 +17,7 @@ struct ViewerTests {
         mouseViewport()
         pointerPosition()
         localCursor()
+        hostPointerMotion()
         keyboardViewport()
         modifiedClicks()
         textFocus()
@@ -259,6 +260,33 @@ struct ViewerTests {
         precondition(viewer.videoAckPeakMS == nil && viewer.encodePeakMS == nil, "Idle intervals have no latency sample")
         viewer.stop()
         precondition(!viewer.showsLocalPointer && viewer.hostFPS == nil && viewer.targetKbps == nil)
+    }
+
+    @MainActor static func hostPointerMotion() {
+        let viewer = ViewerSession(url: URL(string: "ws://192.168.1.2:48191/stream?route=lan&secret=x")!)
+        defer { viewer.stop() }
+        viewer.receiveControl(#"{"type":"hello","platform":"macos","local_cursor":true,"cursor_in_video":false}"#)
+        func sample(_ id: Int, _ x: Int) {
+            viewer.receiveControl(#"{"type":"pointer_position","id":\#(id),"follow":true,"x":\#(x),"y":50,"width":100,"height":100}"#)
+        }
+        sample(1, 10)
+        sample(1, 20)
+        sample(1, 30)
+        precondition(viewer.showsLocalPointer && viewer.position.x == 0.3,
+                     "Follow successive Mac mouse moves without another query or video frame")
+        viewer.move(.zero, force: true)
+        sample(1, 40)
+        precondition(viewer.position == .zero, "A delayed Mac sample must not undo local input")
+        viewer.requestPointerPosition()
+        sample(2, 50)
+        sample(1, 60)
+        precondition(viewer.position.x == 0.5, "Only the latest subscription can advance the pointer")
+        viewer.releaseInput()
+        sample(2, 65)
+        precondition(viewer.position.x == 0.65, "Keyboard focus changes must not interrupt active tracking")
+        viewer.receiveControl(#"{"type":"cursor_state","cursor_in_video":true}"#)
+        sample(2, 70)
+        precondition(!viewer.showsLocalPointer && viewer.position.x == 0.65)
     }
 
     static func keyboardViewport() {

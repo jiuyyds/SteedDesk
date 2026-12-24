@@ -125,6 +125,47 @@ struct HostVideoTiming {
     }
 }
 
+/// A hidden cursor can move without ScreenCaptureKit producing any frames.
+@MainActor
+final class HostPointerUpdates {
+    private var timer: DispatchSourceTimer?
+    private var sending = false
+
+    func stop() {
+        timer?.cancel()
+        timer = nil
+    }
+
+    func query(_ command: HostCommand, canFollow: Bool, server: HostServer,
+               read: @escaping () -> (cursor: CGPoint, area: CGRect)?) {
+        guard let id = command.id else { return }
+        stop()
+        guard canFollow, command.follow == true else {
+            if let sample = read(), !sample.area.isEmpty {
+                server.sendJSON(HostCapture.pointerPosition(id: id, cursor: sample.cursor, in: sample.area))
+            }
+            return
+        }
+
+        // Keep one send in flight. A slow socket will get the latest sample
+        // on the next tick instead of a queue of obsolete positions.
+        var previous: (CGPoint, CGRect)?
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.setEventHandler { [weak self] in
+            guard let self, !self.sending, let sample = read(), !sample.area.isEmpty else { return }
+            if let previous, previous == sample { return }
+            previous = sample
+            var message = HostCapture.pointerPosition(id: id, cursor: sample.cursor, in: sample.area)
+            message["follow"] = true
+            self.sending = true
+            server.sendJSON(message) { [weak self] in self?.sending = false }
+        }
+        timer.schedule(deadline: .now(), repeating: .nanoseconds(1_000_000_000 / 60), leeway: .milliseconds(1))
+        timer.resume()
+        self.timer = timer
+    }
+}
+
 /// One authenticated session. Keep input, heartbeat and configuration on the
 /// main actor. ScreenCaptureKit delivers pixels directly to HostVideoOutput.
 @MainActor
@@ -133,6 +174,7 @@ final class HostCapture: NSObject, SCStreamDelegate {
     private let server: HostServer
     private let input = HostInput()
     private let textFocus = HostTextFocus()
+    private let pointerUpdates = HostPointerUpdates()
     private let displayID = CGMainDisplayID()
     private var stream: SCStream?
     private let video = HostVideoOutput()
@@ -208,6 +250,7 @@ final class HostCapture: NSObject, SCStreamDelegate {
         active = false
         heartbeat?.cancel()
         heartbeat = nil
+        pointerUpdates.stop()
         input.releaseAll()
         if let stream {
             try? stream.removeStreamOutput(video, type: .screen)
@@ -228,6 +271,7 @@ final class HostCapture: NSObject, SCStreamDelegate {
         config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         config.capturesAudio = false
         cursorInVideo = config.showsCursor
+        if cursorInVideo { pointerUpdates.stop() }
         // A pointer lock or permission change only affects screen capture.
         // Keep the encoder and input session running across these transitions.
         guard requested != applied else { return config }
@@ -271,6 +315,8 @@ final class HostCapture: NSObject, SCStreamDelegate {
         guard active, video.readyForInput, CGDisplayIsActive(displayID) != 0 else { return }
         let area = CGDisplayBounds(displayID)
         guard let packet = HostInputPacket(data, area: area) else { return }
+        // The viewer resumes with a fresh query ID once local input settles.
+        if packet.relativePointer != nil { pointerUpdates.stop() }
         if requested.windowsController, let locked = packet.relativePointer, locked != pointerLocked {
             pointerLocked = locked
             updateIfNeeded()
@@ -282,11 +328,12 @@ final class HostCapture: NSObject, SCStreamDelegate {
         guard active else { return }
         switch command.type {
         case "query_pointer_position":
-            guard video.readyForInput, !requested.viewOnly, let id = command.id,
-                  let cursor = CGEvent(source: nil)?.location else { return }
-            let area = CGDisplayBounds(displayID)
-            guard !area.isEmpty else { return }
-            server.sendJSON(Self.pointerPosition(id: id, cursor: cursor, in: area))
+            guard video.readyForInput, !requested.viewOnly else { return }
+            pointerUpdates.query(command, canFollow: requested.localCursor && !cursorInVideo, server: server) {
+                [displayID] in
+                guard let cursor = CGEvent(source: nil)?.location else { return nil }
+                return (cursor, CGDisplayBounds(displayID))
+            }
         case "query_text_focus":
             guard video.readyForInput, !requested.viewOnly, let id = command.id else { return }
             input.focus.request(id: id, read: { [textFocus] point in

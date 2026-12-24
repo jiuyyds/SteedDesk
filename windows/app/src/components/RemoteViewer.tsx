@@ -21,6 +21,7 @@ import {
 import { useI18n } from "../i18n";
 import { api } from "../tauriApi";
 import { createClipboardSession } from "../clipboardSession";
+import { createHostPointer, videoRect, type PointerSample } from "../hostPointer";
 import type { ClipboardUiEvent, OcrRecognitionResult, QualityMode } from "../types";
 
 type SharpnessMode = "auto" | "strong" | "off";
@@ -423,6 +424,7 @@ export function RemoteViewer() {
   const measuredRtt = params.get("rtt") || "-";
   const routeKind = params.get("route") || "p2p";
   const viewOnly = params.get("viewOnly") === "1" || params.get("viewOnly") === "true";
+  const requestLocalCursor = routeKind === "lan" && !viewOnly;
 
   const stageRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -441,6 +443,24 @@ export function RemoteViewer() {
     width: initWidth > 0 ? initWidth : 1920,
     height: initHeight > 0 ? initHeight : 1080,
   });
+  const arrowRef = useRef<HTMLSpanElement | null>(null);
+  const hostPointer = useMemo(() => createHostPointer(
+    (query) => {
+      const ws = wsRef.current;
+      if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify(query));
+    },
+    (point) => {
+      const arrow = arrowRef.current;
+      const stage = stageRef.current;
+      if (!arrow || !stage) return;
+      arrow.hidden = !point;
+      if (!point) return;
+      const rect = videoRect(stage.getBoundingClientRect(), currentStreamSizeRef.current);
+      const x = rect.x + rect.width * point[0];
+      const y = rect.y + rect.height * point[1];
+      arrow.style.transform = `translate3d(${x}px, ${y}px, 0)`;
+    },
+  ), []);
 
   const [qualityMode, setQualityMode] = useState<QualityMode>(initMode);
   const [sharpnessMode, setSharpnessMode] = useState<SharpnessMode>("auto");
@@ -941,6 +961,7 @@ export function RemoteViewer() {
     const syncPhysicalCanvas = () => {
       const phys = syncCanvasToStage(canvas);
       if (!phys) return;
+      hostPointer.redraw();
       if (glRendererRef.current && !glRendererRef.current.isLost()) {
         const eff = computeEffectiveSharpness(
           sharpnessModeRef.current,
@@ -1034,10 +1055,15 @@ export function RemoteViewer() {
     let configuredHeight = 0;
     let lastReportedFps = 0;
     let activeWs: WebSocket | null = null;
+    let localCursor = false;
     supportsCursorSync.current = false;
     setCursorInVideo(false);
-    const endClipboard = () => clipboard.stream(false);
-    window.addEventListener("pagehide", endClipboard);
+    const endSession = () => {
+      localCursor = false;
+      hostPointer.enable(false);
+      clipboard.stream(false);
+    };
+    window.addEventListener("pagehide", endSession);
 
     const fpsTimer = setInterval(() => {
       lastReportedFps = decodedFramesInWindow;
@@ -1106,6 +1132,7 @@ export function RemoteViewer() {
                 width: frame.displayWidth,
                 height: frame.displayHeight,
               };
+              hostPointer.redraw();
               setResolutionLabel(`${frame.displayWidth}×${frame.displayHeight}`);
             }
 
@@ -1204,7 +1231,8 @@ export function RemoteViewer() {
         `&width=${initWidth}&height=${initHeight}&fps=${initFps}&bitrate=${initBitrate}` +
         `&codecs=${encodeURIComponent(codecs)}&abr=${initMode === "auto" ? 1 : 0}` +
         `&res_locked=${initMode === "auto" ? 0 : 1}` +
-        `&view_only=${viewOnly ? 1 : 0}`;
+        `&view_only=${viewOnly ? 1 : 0}` +
+        (requestLocalCursor ? "&local_cursor=1" : "");
 
       const ws = new WebSocket(wsUrl);
       ws.binaryType = "arraybuffer";
@@ -1222,15 +1250,15 @@ export function RemoteViewer() {
         if (closed) return;
         if (typeof ev.data === "string") {
           try {
-            const msg = JSON.parse(ev.data) as {
+            const msg = JSON.parse(ev.data) as PointerSample & {
               type?: string;
               platform?: string;
+              local_cursor?: boolean;
+              view_only?: boolean;
               cursor_in_video?: boolean;
               codec?: string;
               codec_family?: string;
               encoder?: string;
-              width?: number;
-              height?: number;
               src_width?: number;
               src_height?: number;
               ts_ms?: number;
@@ -1243,8 +1271,15 @@ export function RemoteViewer() {
               reason?: string;
               message?: string;
             };
+            if (msg.type === "pointer_position") {
+              hostPointer.receive(msg);
+              return;
+            }
             if (msg.type === "cursor_state") {
-              if (typeof msg.cursor_in_video === "boolean") setCursorInVideo(msg.cursor_in_video);
+              if (typeof msg.cursor_in_video === "boolean") {
+                setCursorInVideo(msg.cursor_in_video);
+                hostPointer.enable(localCursor && !msg.cursor_in_video);
+              }
               return;
             }
             if (msg.type === "clipboard_state") {
@@ -1289,6 +1324,8 @@ export function RemoteViewer() {
               supportsCursorSync.current = typeof msg.cursor_in_video === "boolean";
               setCursorInVideo(msg.cursor_in_video ?? msg.platform === "macos");
               if (document.pointerLockElement === canvasRef.current) syncPointerLock(true);
+              localCursor = requestLocalCursor && !msg.view_only && msg.local_cursor === true;
+              hostPointer.enable(localCursor && msg.cursor_in_video === false);
               if (!viewOnly && ws.readyState === WebSocket.OPEN) clipboard.stream(true, msg.clipboard_enabled);
               if (msg.encoder) setEncoderLabel(msg.encoder);
               if (msg.codec_family) setLiveCodecFamily(msg.codec_family);
@@ -1297,6 +1334,7 @@ export function RemoteViewer() {
               }
               if (msg.width && msg.height) {
                 currentStreamSizeRef.current = { width: msg.width, height: msg.height };
+                hostPointer.redraw();
                 setResolutionLabel(`${msg.width}×${msg.height}`);
                 if (msg.src_width && msg.src_height) {
                   const isNative =
@@ -1320,7 +1358,7 @@ export function RemoteViewer() {
               }
               ensureDecoder(msg.codec || "avc1.4D0028", msg.width ?? 0, msg.height ?? 0);
             } else if (msg.type === "error") {
-              endClipboard();
+              endSession();
               setConnState("error");
               setStatusError(msg.message || "Remote stream error");
             }
@@ -1382,7 +1420,7 @@ export function RemoteViewer() {
 
       ws.onerror = () => {
         if (!closed) {
-          endClipboard();
+          endSession();
           setConnState("error");
           setStatusError("WebSocket connection error");
         }
@@ -1390,7 +1428,7 @@ export function RemoteViewer() {
 
       ws.onclose = () => {
         if (!closed) {
-          endClipboard();
+          endSession();
           setPrivacyActive(false);
           setConnState("closed");
         }
@@ -1399,8 +1437,8 @@ export function RemoteViewer() {
 
     return () => {
       closed = true;
-      window.removeEventListener("pagehide", endClipboard);
-      endClipboard();
+      window.removeEventListener("pagehide", endSession);
+      endSession();
       clearInterval(fpsTimer);
       clearInterval(statsTimer);
       try {
@@ -1412,13 +1450,14 @@ export function RemoteViewer() {
         } catch {}
       }
     };
-  }, [targetIp, streamPort, secret, controllerName, initWidth, initHeight, initFps, initBitrate, initMode, viewOnly, clipboard]);
+  }, [targetIp, streamPort, secret, controllerName, initWidth, initHeight, initFps, initBitrate, initMode, viewOnly, clipboard, requestLocalCursor, hostPointer]);
 
   function syncPointerLock(locked: boolean) {
     const ws = wsRef.current;
     if (supportsCursorSync.current && ws?.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify({ type: "config", pointer_locked: locked }));
     }
+    hostPointer.lock(locked);
   }
 
   useEffect(() => {
@@ -1525,22 +1564,9 @@ export function RemoteViewer() {
     const rect = target.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return null;
 
-    const videoAspect = streamSize.width / streamSize.height;
-    const rectAspect = rect.width / rect.height;
-    let drawW = rect.width;
-    let drawH = rect.height;
-    let offsetX = 0;
-    let offsetY = 0;
-    if (rectAspect > videoAspect) {
-      drawW = rect.height * videoAspect;
-      offsetX = (rect.width - drawW) / 2;
-    } else {
-      drawH = rect.width / videoAspect;
-      offsetY = (rect.height - drawH) / 2;
-    }
-
-    const nx = Math.min(1, Math.max(0, (clientX - rect.left - offsetX) / drawW));
-    const ny = Math.min(1, Math.max(0, (clientY - rect.top - offsetY) / drawH));
+    const video = videoRect(rect, streamSize);
+    const nx = Math.min(1, Math.max(0, (clientX - rect.left - video.x) / video.width));
+    const ny = Math.min(1, Math.max(0, (clientY - rect.top - video.y) / video.height));
     return [nx, ny];
   }
 
@@ -1551,6 +1577,7 @@ export function RemoteViewer() {
       return;
     }
     // A time cutoff can discard the final position on high-refresh displays.
+    hostPointer.local("move", e.buttons !== 0);
     const coords = getNormalizedCoords(e.clientX, e.clientY);
     if (coords) {
       sendMouseMovePacket(wsRef.current, coords[0], coords[1]);
@@ -1565,7 +1592,7 @@ export function RemoteViewer() {
       sendMouseButtonRelativePacket(wsRef.current, e.button, true);
       return;
     }
-    const coords = getNormalizedCoords(e.clientX, e.clientY);
+    const coords = hostPointer.local("button", true) ?? getNormalizedCoords(e.clientX, e.clientY);
     if (coords) {
       sendMouseButtonPacket(wsRef.current, e.button, true, coords[0], coords[1]);
     }
@@ -1578,7 +1605,7 @@ export function RemoteViewer() {
       sendMouseButtonRelativePacket(wsRef.current, e.button, false);
       return;
     }
-    const coords = getNormalizedCoords(e.clientX, e.clientY);
+    const coords = hostPointer.local("button", e.buttons !== 0) ?? getNormalizedCoords(e.clientX, e.clientY);
     if (coords) {
       sendMouseButtonPacket(wsRef.current, e.button, false, coords[0], coords[1]);
     }
@@ -1652,6 +1679,7 @@ export function RemoteViewer() {
   }
 
   async function handleDisconnect() {
+    hostPointer.enable(false);
     clipboard.stream(false);
     try {
       wsRef.current?.close();
@@ -1866,6 +1894,11 @@ export function RemoteViewer() {
       </header>
 
       <div className="viewer-stage" ref={stageRef}>
+        <span className="viewer-host-pointer" aria-hidden="true" ref={arrowRef} hidden>
+          <svg width="16" height="23" viewBox="0 0 16 23">
+            <path d="M1 1v17l4.5-4 3.5 8 3.5-1.5-3.5-8h6z" fill="white" stroke="black" strokeLinejoin="round" />
+          </svg>
+        </span>
         <canvas
           ref={canvasRef}
           tabIndex={0}

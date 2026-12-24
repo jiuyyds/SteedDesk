@@ -22,7 +22,7 @@ use freedesk_windows_clipboard::{default_host_staging_dir, local_machine_fingerp
 use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::{mpsc, watch, Notify};
 use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
 use tokio_tungstenite::tungstenite::http::StatusCode;
 use tokio_tungstenite::tungstenite::Message;
@@ -163,6 +163,7 @@ impl SendMetrics {
 }
 
 struct SharedStreamConfig {
+    local_cursor: bool,
     bitrate_kbps: AtomicU32,
     max_bitrate_kbps: AtomicU32,
     fps: AtomicU32,
@@ -541,6 +542,7 @@ async fn handle_stream_client(
     }
 
     let cfg = Arc::new(SharedStreamConfig {
+        local_cursor: options.local_cursor,
         bitrate_kbps: AtomicU32::new(options.bitrate_kbps),
         max_bitrate_kbps: AtomicU32::new(options.max_bitrate_kbps()),
         fps: AtomicU32::new(options.fps),
@@ -579,9 +581,22 @@ async fn handle_stream_client(
 
     let (mut ws_sink, mut ws_source) = ws_stream.split();
     let send_metrics = Arc::clone(&metrics);
+    // The Windows stream shares one socket with video. Keep only the latest
+    // cursor position while a large video frame is being written.
+    let (pointer_tx, mut pointer_rx) = watch::channel(None::<ServerMessage>);
 
     let send_task = tokio::spawn(async move {
-        while let Some(msg) = rx.recv().await {
+        loop {
+            let msg = tokio::select! {
+                msg = rx.recv() => match msg {
+                    Some(msg) => msg,
+                    None => break,
+                },
+                Ok(()) = pointer_rx.changed() => {
+                    let Some(position) = pointer_rx.borrow_and_update().clone() else { continue };
+                    OutboundMsg::Text(position)
+                }
+            };
             match msg {
                 OutboundMsg::Text(message) => {
                     let Ok(text) = serde_json::to_string(&message) else {
@@ -613,10 +628,21 @@ async fn handle_stream_client(
     let input_dispatcher = if view_only {
         None
     } else {
-        let pointer_tx = ctrl_out_tx.clone();
-        Some(InputDispatcher::start(move |position| {
-            let _ = pointer_tx.try_send(OutboundMsg::Text(position));
-        }))
+        let rect = Arc::clone(&capture_rect);
+        Some(InputDispatcher::start(
+            move || rect.load(),
+            move |position| {
+                pointer_tx.send_if_modified(|last| {
+                    if matches!(position, ServerMessage::PointerPosition { follow: true, .. })
+                        && last.as_ref() == Some(&position)
+                    {
+                        return false;
+                    }
+                    *last = Some(position);
+                    true
+                });
+            },
+        ))
     };
     let focus_tx = ctrl_out_tx.clone();
     let focus_queries = text_focus::start(view_only, text_focus::detect, move |id, editable| {
@@ -661,9 +687,9 @@ async fn handle_stream_client(
                                         let _ = queries.send(id);
                                     }
                                 }
-                                ControlCommand::QueryPointerPosition { id } => {
+                                ControlCommand::QueryPointerPosition { id, follow } => {
                                     if let Some(dispatcher) = &input_dispatcher {
-                                        dispatcher.query_pointer_position(id, capture_rect.load());
+                                        dispatcher.query_pointer_position(id, follow && options.local_cursor);
                                     }
                                 }
                                 ControlCommand::SetPrivacyScreen { enabled } => {
@@ -754,6 +780,7 @@ async fn handle_stream_client(
     }
 
     stop_flag.store(true, Ordering::SeqCst);
+    drop(input_dispatcher);
     drop(focus_queries);
     stop_active_audio(&active_audio);
     drop(privacy_curtain);
@@ -782,6 +809,7 @@ fn send_hello(
     fps: u32,
     bitrate_kbps: u32,
     encoder: &H264Encoder,
+    local_cursor: bool,
     blocking: bool,
 ) -> bool {
     let hello = ServerMessage::Hello(HelloPayload {
@@ -795,6 +823,8 @@ fn send_hello(
         codec: encoder.codec_string().to_string(),
         codec_family: encoder.codec(),
         supports_text_input: true,
+        local_cursor,
+        cursor_in_video: local_cursor.then_some(false),
     });
     if blocking {
         tx.blocking_send(OutboundMsg::Text(hello)).is_ok()
@@ -859,6 +889,7 @@ fn run_capture_encode_loop(
         fps,
         bitrate_kbps,
         &encoder,
+        cfg.local_cursor,
         true,
     ) {
         return;
@@ -940,6 +971,7 @@ fn run_capture_encode_loop(
                     fps,
                     bitrate_kbps,
                     &encoder,
+                    cfg.local_cursor,
                     true,
                 );
             }
@@ -1052,6 +1084,7 @@ fn run_capture_encode_loop(
                     fps,
                     bitrate_kbps,
                     &encoder,
+                    cfg.local_cursor,
                     false,
                 );
             }
@@ -1094,6 +1127,7 @@ fn run_capture_encode_loop(
                             fps,
                             bitrate_kbps,
                             &encoder,
+                            cfg.local_cursor,
                             false,
                         );
                     }
@@ -1174,6 +1208,7 @@ fn run_capture_encode_loop(
                                     fps,
                                     bitrate_kbps,
                                     &encoder,
+                                    cfg.local_cursor,
                                     false,
                                 );
                             }
