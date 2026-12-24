@@ -4,7 +4,43 @@ import VideoToolbox
 /// Exercise the broadcast encoder through the real WebSocket and Annex B decoder.
 @main
 struct BroadcastVideoTests {
+    // Exercise the iOS 15 scaler even when this suite runs on a newer Mac.
+    static func checkScaling(_ format: OSType) throws {
+        func makeBuffer(_ width: Int, _ height: Int) -> CVPixelBuffer {
+            var buffer: CVPixelBuffer?
+            let result = CVPixelBufferCreate(nil, width, height, format, nil, &buffer)
+            guard result == noErr, let buffer else { preconditionFailure() }
+            return buffer
+        }
+        let source = makeBuffer(120, 78)
+        let target = makeBuffer(60, 38)
+        let planar = CVPixelBufferIsPlanar(source)
+        func check(_ buffer: CVPixelBuffer, fill: Bool) {
+            precondition(CVPixelBufferLockBaseAddress(buffer, []) == kCVReturnSuccess)
+            defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
+            for plane in 0..<(planar ? 2 : 1) {
+                let data = planar ? CVPixelBufferGetBaseAddressOfPlane(buffer, plane) : CVPixelBufferGetBaseAddress(buffer)
+                let stride = planar ? CVPixelBufferGetBytesPerRowOfPlane(buffer, plane) : CVPixelBufferGetBytesPerRow(buffer)
+                let rows = planar ? CVPixelBufferGetHeightOfPlane(buffer, plane) : CVPixelBufferGetHeight(buffer)
+                let width = CVPixelBufferGetWidth(buffer) * (planar ? 1 : 4)
+                let value = UInt8(64 + 96 * plane)
+                if fill {
+                    memset(data!, Int32(value), stride * rows)
+                } else {
+                    let lastPixel = data!.load(fromByteOffset: (rows - 1) * stride + width - 1, as: UInt8.self)
+                    precondition(abs(Int(lastPixel) - Int(value)) <= 1)
+                }
+            }
+        }
+        check(source, fill: true)
+        try BroadcastVideo.scalePixels(source, to: target)
+        check(target, fill: false)
+    }
+
     @MainActor static func main() async throws {
+        try checkScaling(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
+        try checkScaling(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
+        try checkScaling(kCVPixelFormatType_32BGRA)
         let server = try HostServer(address: "127.0.0.1", secret: "test", hostname: "iPad")
         try await server.start()
         defer { server.stop() }
@@ -89,10 +125,41 @@ struct BroadcastVideoTests {
         video.requestKeyframe()
         try await Task.sleep(for: .milliseconds(1100))
         precondition(frames.count == 5, "Resent a frame after capture was paused")
-        video.stop()
+
+        // The first frame after the system resumes capture must be decodable
+        // on the same connection, even if the device rotated while paused.
         video.push(image, orientation: .left, timestamp: 500_000)
-        try await Task.sleep(for: .milliseconds(100))
-        precondition(frames.count == 5 && failure == nil)
+        try await wait { frames.count == 6 }
+        precondition(headers.last?["orientation"] as? Int == 8 && frames[5][1] & 1 == 1)
+        var resumed = ViewerVideo(hevc: false)
+        let first = try resumed.sample(frames[5])
+        precondition(first.presentationTimeStamp.value == 500_000)
+
+        // iOS can invalidate the hardware encoder on the way to the Home Screen
+        // while ScreenCaptureKit and the viewer's socket both remain active.
+        let headerCount = headers.count
+        guard let foreground = video.encoder else { preconditionFailure("Missing foreground encoder") }
+        foreground.invalidate()
+        video.push(image, orientation: .left, timestamp: 600_000)
+        try await wait { frames.count == 7 }
+        precondition(video.encoder !== foreground && headers.count == headerCount + 1)
+        precondition(frames[6][1] & 1 == 1 && headers.last?["orientation"] as? Int == 8)
+        var background = ViewerVideo(hevc: false)
+        let keyframe = try background.sample(frames[6])
+        precondition(keyframe.presentationTimeStamp.value >= 600_000)
+        video.push(image, orientation: .left, timestamp: 700_000)
+        try await wait { frames.count == 8 }
+        _ = try background.sample(frames[7])
+
+        // Stopping while VideoToolbox is being reacquired must cancel the
+        // queued retry, including its copy of the most recent screen image.
+        video.encoder?.invalidate()
+        video.push(image, orientation: .left, timestamp: 800_000)
+        try await wait { video.encoder == nil }
+        video.stop()
+        video.push(image, orientation: .left, timestamp: 900_000)
+        try await Task.sleep(for: .milliseconds(150))
+        precondition(frames.count == 8 && video.encoder == nil && failure == nil)
         print("Broadcast video tests passed")
     }
 }
