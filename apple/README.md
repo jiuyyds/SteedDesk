@@ -1,6 +1,6 @@
 # SteedDesk Apple 客户端
 
-macOS 和 iOS 共用一个 Xcode 工程 [apple/SteedDesk.xcodeproj](SteedDesk.xcodeproj)。选择 `SteedDesk macOS` 方案构建 [Mac 双向客户端](Docs/macOS.md)，选择 `SteedDesk iOS` 方案构建 [iPhone 与 iPad 客户端及广播扩展](Docs/iOS.md)。最低系统版本为 macOS 14 和 iOS 17。
+macOS 和 iOS 共用一个 Xcode 工程 [apple/SteedDesk.xcodeproj](SteedDesk.xcodeproj)。选择 `SteedDesk macOS` 方案构建 [Mac 双向客户端](Docs/macOS.md)，选择 `SteedDesk iOS` 方案构建 [iPhone 与 iPad 客户端及广播扩展](Docs/iOS.md)。最低系统版本为 macOS 14 和 iOS 15。
 
 ## 目录导览
 
@@ -33,11 +33,13 @@ xcodebuild -project apple/SteedDesk.xcodeproj -scheme 'SteedDesk iOS' -configura
 
 ## 连接与权限
 
-- [iPhone 和 iPad 之间的屏幕共享](Docs/iOS.md)使用六位配对码。共享方需要在系统面板确认，观看方只能看画面。画面优先走局域网，跨网仅允许 P2P 直连，禁止中继。发屏端使用[独立的临时网络](Sources/Broadcast/)。
+- [iPhone 和 iPad 屏幕共享](Docs/iOS.md)支持在「我的设备」直接连接同账号设备，只有「临时协助」使用六位配对码。共享方需要在系统面板确认，观看方只能看画面。[共享端](Sources/Broadcast/)优先使用局域网，跨网仅允许 P2P 直连。
 - [Sources/App](Sources/App/)、[Sources/Services](Sources/Services/) 和 [Sources/Views](Sources/Views/) 提供账号登录、注册、设备管理、心跳、临时配对和画质选择。[Rust/Bridge](Rust/Bridge/) 通过 C 接口使用 [freedesk-core](../core/README.md) 的 API、地址分配、配对角色、链路探测和画质策略。选中「记住登录状态」时仅将刷新令牌放入系统钥匙串。
 - Windows 和 Mac 可以在同一局域网内互相控制，iPhone 和 iPad 可以控制两者。同账号和配对码默认优先直连，直连不可达时通过 EasyTier 2.6.4 和 smoltcp 转发到回环端口。对方明确拒绝或未开启远控时停止连接。跨账号临时授权只允许局域网连接。
 - 局域网发现使用 UDP 48193，网关和串流默认使用 TCP 48190 和 48191。Apple 端仅使用物理网卡所在的 IPv4 私网子网，排除虚拟网段 `10.144.0.0/16`。局域网协议以明文传送认证信息、画面和剪贴板内容，请只在可信网络中使用。可在「设置 → 远程桌面」关闭发起连接时的局域网优先选项。
-- [Sources/Viewer](Sources/Viewer/) 处理 H.264、HEVC、键鼠、剪贴板及 Windows 的隐私屏和远程终端。画质「自动」按测速选择初始档位，未确认直连时保守选档，可在串流菜单手动切换。
+- 「我的设备」按服务端顺序编号，包含本机和离线设备。拖动编号或使用卡片菜单调整顺序、重命名。账号默认最多绑定 6 台设备，具体上限由服务端设置。名额已满时可确认移除旧设备并继续登录，无需再次输入验证码或密码。被移除的设备会收到退出通知，推送不可用时通过心跳和设备列表核对。
+- [Sources/Viewer](Sources/Viewer/) 处理 H.264、HEVC、键鼠、剪贴板及 Windows 的隐私屏和远程终端。连接电脑时跳过带宽测速。自动画质从原生分辨率、60 fps 起步，局域网、P2P 和中继的请求码率分别为 35、16 和 6 Mbps。Mac 被控端在局域网自动模式下从 16 Mbps 起步，根据心跳和视频拥塞情况调整至多 35 Mbps。手动指定的分辨率保持锁定。点设备卡片的「测速」可单独查看路由、延迟和带宽。
+- 「关于」显示版本、构建号、推送状态、项目仓库和反馈邮箱。可手动检查当前平台和架构的更新，Apple 端不会自动安装。
 - [Mac 共享剪贴板](Docs/macOS.md#共享剪贴板)支持 Mac 与 Windows 互控以及两台 Mac 互控。Mac 远控连接后自动双向同步新复制的文字和图片，仅观看模式下禁用。iPhone 和 iPad 继续使用手动收发。
 - 加入临时配对或在 Mac 上创建配对会暂停账号网络。共享关闭、配对结束或到期后会断开临时连接。使用账号登录时会恢复账号网络，Mac 需手动重新开启共享。异常退出时服务端按配对有效期回收。
 - 在远程工具栏选择文字识别，可识别整张画面或拖动框选区域。Vision 在本机处理截图，无需将画面上传到服务器。

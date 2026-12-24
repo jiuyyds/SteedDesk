@@ -13,7 +13,7 @@
 | **[总纲 PRD (本文档)](PRD.md)** | 全端通用 | 产品定位、核心架构、三大连接模式、统一协议、全端能力矩阵 |
 | **[Windows 端 PRD](prd/windows.md)** | Windows 10 (1903+) / 11 `x64` | **首发旗舰双向端**（主控 + 被控，系统级无人值守、GPU 零拷贝、全套效率工具箱）✅ 已落地 |
 | **[macOS 端 PRD](prd/macos.md)** | macOS 14+ (`arm64` / `x64`) | **原生双向端**（主控 + 被控，ScreenCaptureKit + VideoToolbox + 权限流 + 自动剪贴板）✅ 已落地 |
-| **[iOS / iPadOS 端 PRD](prd/ios.md)** | iPhone & iPad (iOS/iPadOS 17+) | **原生移动主控端**（纯主控，触控手势体系、iPad 键鼠外设、Vision OCR）✅ 已落地 |
+| **[iOS / iPadOS 端 PRD](prd/ios.md)** | iPhone & iPad (iOS/iPadOS 15+) | **原生移动主控端与屏幕共享端**（触控操作、iPad 键鼠、Vision OCR、授权后后台共享）✅ 已落地 |
 | **[Linux 端 PRD](prd/linux.md)** | 主流桌面与无头 Linux (`x64` / `arm64`) | **跨平台双向/无头端**（Wayland PipeWire / X11 双栈、VA-API/NVENC、systemd 守护）📋 规划中 |
 | **[后台服务器端 PRD](prd/server.md)** | Cloudflare Workers + D1 + R2 + DO | **零视频中转云端控制面与运维管理后台**（鉴权、设备治理、配对、推送更新、Admin API）✅ 已落地，持续演进 |
 
@@ -51,14 +51,15 @@ flowchart TB
   subgraph Clients["终端矩阵"]
     WIN["Windows 双向端 (Tauri + LocalSystem Daemon)"]
     MAC["macOS 双向端 (SwiftUI + ScreenCaptureKit + 用户态 Mesh)"]
-    IOS["iOS / iPadOS 主控端 (SwiftUI + UIKit 手势/外设 + 用户态 Mesh)"]
+    IOS["iOS / iPadOS 主控与仅观看共享 (SwiftUI + UIKit 手势/外设 + 用户态 Mesh)"]
     LNX["Linux 双向/无头端 (Wayland/X11 + systemd Daemon)"]
   end
 
   Clients -.->|"低频控制信令 HTTPS / WS"| Cloud
   WIN <==>|"LAN Direct (48190/48191) 或 EasyTier P2P 加密隧道"| MAC
-  IOS ==>|"EasyTier P2P 加密隧道 (纯主控)"| WIN
-  IOS ==>|"EasyTier P2P 加密隧道 (纯主控)"| MAC
+  IOS ==>|"远控电脑"| WIN
+  IOS ==>|"远控电脑"| MAC
+  IOS ==>|"屏幕共享：LAN 或 P2P 直连"| IOS
   LNX <==>|"LAN Direct 或 EasyTier P2P 加密隧道"| WIN
 ```
 
@@ -68,7 +69,9 @@ flowchart TB
 | :--- | :--- | :--- | :--- |
 | **1. 同账号无人值守直连** | 个人多台设备、家人长期常用设备 | 邮箱 OTP 或密码登录，账号级 `mesh_secret` + `device_id` 双重校验，免弹窗直连 | 优先物理局域网 `LAN Direct`（450ms Happy Eyeballs 竞速），不可达无缝回退 EasyTier P2P / 公共中继 |
 | **2. 局域网附近设备弹窗授权** | 同局域网内不同账号或未登录设备临时协作 | UDP `48193` 局域网发现，被控端置顶弹窗审批（45s TTL / 15s 拒接冷却），通过后签发 48 位一次性内存密钥，断开即销毁 | 仅限物理内网直连（网关严格拦截公网与 `10.144.x.x` 虚拟网段请求） |
-| **3. 6 位一次性配对码协助** | 跨网/同网一次性帮朋友修电脑（支持无登录与已登录双入口） | 32 字符无歧义集（剔除 `0/O/1/I/L`），15 分钟有效期，单次加入防重入，任意一方断开即永久销毁临时密钥 | 建连时同步交换 `host_lan_ips` + `pairing_code_tag`，同局域网 1 秒内升级 LAN 直连，跨网走临时 EasyTier 虚拟网 |
+| **3. 6 位一次性配对码协助** | 临时远控电脑或观看 iPhone / iPad 屏幕（可免登录） | 32 字符无歧义集（剔除 `0/O/1/I/L`），15 分钟有效期，单次加入防重入，任意一方断开即永久销毁临时密钥 | 建连时同步交换 `host_lan_ips` + `pairing_code_tag`，同局域网 1 秒内升级 LAN 直连，跨网走临时 EasyTier 虚拟网 |
+
+iPhone / iPad 共享方在「我的设备」开启共享并在系统面板确认后，同账号设备可直接连接观看。「临时协助」使用六位码邀请观看。两种方式均限一人观看。切换到其他 App 时继续推送画面，通知等敏感信息也可能被看到。共享不传音频，不接受远程输入，优先局域网直连，跨网仅用 P2P 直连。共享方可在应用或系统中停止共享。观看方断开或临时配对到期也会结束共享。
 
 ### 2.3 账号与设备生命周期统一规范（最新需求）
 1. **双轨登录与密码管理**：
@@ -120,13 +123,13 @@ flowchart TB
 
 | 能力模块 | Windows | macOS | iOS / iPadOS | Linux | 备注 |
 | :--- | :---: | :---: | :---: | :---: | :--- |
-| **主控端（发起控屏）** | ✅ | ✅ | ✅ | 📋 | iOS/iPadOS 专注纯主控 |
-| **被控端（共享本机）** | ✅ | ✅ | ❌ | 📋 | iOS 系统不支持后台长时录屏与全局注入 |
+| **主控端（发起控屏）** | ✅ | ✅ | ✅ | 📋 | iPhone / iPad 可远控电脑 |
+| **共享本机屏幕** | ✅ | ✅ | ✅（仅观看） | 📋 | iOS / iPadOS 每次共享均需用户确认 |
 | **登录 / 锁屏 / UAC 无人值守** | ✅ | ❌ | ❌ | 📋 | Windows 通过 `LocalSystem` 服务实现；macOS 仅用户态会话内有效 |
 | **EasyTier P2P 虚拟组网** | ✅ (Sidecar) | ✅ (应用内用户态) | ✅ (应用内用户态) | 📋 (Daemon) | Apple 端通过 `smoltcp` 免系统 VPN 驱动 |
-| **LAN Direct 物理局域网直连** | ✅ | 📋 | 📋 | 📋 | Windows 已实现 UDP 发现 + 弹窗授权 + 50M 直连；Apple 端当前全走加密 Mesh |
+| **LAN Direct 物理局域网直连** | ✅ | ✅ | ✅ | 📋 | 同账号和临时协助均可直连，局域网明文传输仅适用于可信网络 |
 | **6 位一次性配对码** | ✅ | ✅ | ✅ | 📋 | 全端互通，断开即销毁 |
-| **HEVC / H.264 硬件编解码** | ✅ (MFT + WebCodecs) | ✅ (VT + AVSB) | ✅ (AVSB 解码) | 📋 (VA-API/NVENC) | 支持自动回退 H.264 |
+| **HEVC / H.264 硬件编解码** | ✅ (MFT + WebCodecs) | ✅ (VT + AVSB) | ✅ (VT 编码 + AVSB 解码) | 📋 (VA-API/NVENC) | 支持自动回退 H.264 |
 | **画质锐化增强** | ✅ (WebGL2 CAS) | ❌ | ❌ | 📋 | Windows 支持 自动/强力/关闭 三档 CAS |
 | **远程音频 + 被控端静音** | ✅ (WASAPI + Worklet) | 📋 | 📋 | 📋 (PipeWire) | Windows 已打通 PCM16 / IMA-ADPCM + 静音守护 |
 | **共享剪贴板（文字/图片）** | ✅ (自动双向) | ✅ (自动双向) | ✅ (手动收发) | 📋 (自动双向) | iOS 采用手动模式避免系统频繁粘贴弹窗 |

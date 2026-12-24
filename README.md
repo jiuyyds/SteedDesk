@@ -42,7 +42,7 @@
 
 ---
 
-> **多端支持**　[Windows](windows/) 和 [macOS](apple/Docs/macOS.md) 均支持主控与被控，[iPhone 和 iPad](apple/Docs/iOS.md) 可以控制电脑，也可以通过六位配对码互相共享屏幕，观看方无法控制对方设备。打开 [apple/SteedDesk.xcodeproj](apple/SteedDesk.xcodeproj) 从源码构建，详见 [Apple 端编译和使用说明](apple/README.md)。下文的安装包和功能对照以 Windows 版为准。
+> **多端支持**　[Windows](windows/) 和 [macOS](apple/Docs/macOS.md) 均支持主控与被控，[iPhone 和 iPad](apple/Docs/iOS.md) 可以控制电脑，也可以共享屏幕供同账号设备直接观看。临时协助使用六位配对码。打开 [apple/SteedDesk.xcodeproj](apple/SteedDesk.xcodeproj) 从源码构建，详见 [Apple 端编译和使用说明](apple/README.md)。下文的安装包和功能对照以 Windows 版为准。
 
 **SteedDesk**（原 DeskKite）是一款专为开发者、远程办公、局域网多机协作与亲友协助打造的开源 P2P 远程桌面工具。仅需一个约 **`30 MB`** 的单文件安装包，即同时内置**主控与被控双向一体**能力：
 
@@ -93,7 +93,7 @@
 | **操作系统** | ✅ Windows 10 (1903+) / Windows 11 (`x64`) | 原生支持，Windows 11 自带 WebView2；Windows 10 缺失时安装向导自动引导配置 |
 | **硬件编码加速** | ✅ NVIDIA / Intel / AMD GPU | 自动枚举 Media Foundation 硬件 MFT（优先 HEVC，自动回退 H.264），无硬编时自动回退软件编码 |
 | **硬件解码渲染** | ✅ WebCodecs + WebGL2 | 主控端自动探测硬件 HEVC/H.264 解码能力，并由 WebGL2 CAS 着色器实时渲染 |
-| **Apple 客户端** | macOS 14+ / iOS 17+ / iPadOS 17+ | [原生应用源码与功能范围](apple/README.md) |
+| **Apple 客户端** | macOS 14+ / iOS 15+ / iPadOS 15+ | [原生应用源码与功能范围](apple/README.md) |
 | **跨平台规划** | Linux / Android | 已列入技术路线图 Phase 3（见下方技术路线） |
 
 ### 2. 分辨率、刷新率与高 DPI 适配
