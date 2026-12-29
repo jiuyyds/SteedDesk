@@ -90,9 +90,12 @@ final class DeskStore: ObservableObject {
 
     private let mesh = DeskMesh.shared
     private var bootstrap: Bootstrap?
+    private var networkTask: Task<Void, Error>?
     private var refreshDate = Date.distantFuture
     private var remember = false
-    private var restoring = true
+    // Route the first frame locally. Only verified sessions can use account actions.
+    @Published private(set) var restoringLogin = Keychain.hasSavedLogin
+    @Published private(set) var restoreIssue: String?
     private var operation: Task<Void, Never>?
     private var generation = 0
     private var nextHeartbeat = Date.distantPast
@@ -142,11 +145,14 @@ final class DeskStore: ObservableObject {
     let identities = DeviceIdentities()
 
     func restore() {
-        guard restoring else { return }
-        restoring = false
+        guard restoringLogin, activity == nil else { return }
+        restoreIssue = nil
         perform("正在恢复登录") {
-            guard let token = try Keychain.load() else { return }
             do {
+                guard let token = try Keychain.load() else {
+                    self.restoringLogin = false
+                    return
+                }
                 let session: Account = try await Core.call("refresh", ["token": token])
                 // Refresh rotates the token. Never register a deleted device during restore.
                 try Keychain.save(session.refreshToken)
@@ -160,16 +166,27 @@ final class DeskStore: ObservableObject {
                 let login = Login(session: session, id: id, name: current.deviceName, remember: true)
                 _ = self.identities.remember(session.user, proposedID: id)
                 self.activate(login)
+                self.restoringLogin = false
                 self.setDevices(rows)
                 self.needsSharingSync = current.allowRemote
-                if self.accountBroadcasting { return }
-                try await self.joinAccountNetwork()
-                try await self.heartbeat()
+                // The regular poll sends the first heartbeat once the mesh is ready.
+                self.nextHeartbeat = .distantPast
             } catch let failure as DeskError where failure.status == 401 {
+                self.restoringLogin = false
                 try Keychain.save(nil)
                 throw failure
+            } catch {
+                self.restoreIssue = error.localizedDescription
             }
         }
+    }
+
+    func forgetSavedLogin() {
+        guard restoringLogin, activity == nil else { return }
+        restoringLogin = false
+        restoreIssue = nil
+        do { try Keychain.save(nil) }
+        catch { self.error = error.localizedDescription }
     }
 
     func signIn(_ session: Account, id: String?, name: String, remember: Bool) async throws {
@@ -201,7 +218,7 @@ final class DeskStore: ObservableObject {
         try Keychain.save(login.remember ? login.session.refreshToken : nil)
         activate(login)
         nextHeartbeat = Date().addingTimeInterval(120)
-        try await refresh()
+        try await fetchDevices()
     }
 
     private func activate(_ login: Login) {
@@ -214,6 +231,23 @@ final class DeskStore: ObservableObject {
         #if os(macOS)
         hotkeys.setEnabled(true)
         #endif
+        guard !accountBroadcasting else { return }
+        // Device listing uses the account API and can run independently of EasyTier.
+        networkTask = Task {
+            defer { if !Task.isCancelled { self.networkTask = nil } }
+            do {
+                try Task.checkCancellation()
+                try await self.joinAccountNetwork()
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                if !Task.isCancelled {
+                    self.networkIssue = error.localizedDescription
+                    self.nextHeartbeat = .distantPast
+                }
+                throw error
+            }
+        }
     }
 
     func replace(_ device: Device) async throws {
@@ -266,13 +300,25 @@ final class DeskStore: ObservableObject {
         }
     }
 
+    private func ensureAccountNetwork() async throws {
+        if let networkTask { try await networkTask.value }
+        else if bootstrap == nil { try await joinAccountNetwork() }
+    }
+
+    private func cancelNetworkStartup() {
+        networkTask?.cancel()
+        networkTask = nil
+    }
+
     private func joinAccountNetwork() async throws {
         guard !accountBroadcasting else { throw CancellationError() }
         let token = try await accessToken()
         let cidr: String = try Core.local("address", ["id": deviceID])
         let config: Bootstrap = try await Core.call("bootstrap", ["token": token])
+        try Task.checkCancellation()
         guard account?.accessToken == token, pairing == nil, !accountBroadcasting else { throw CancellationError() }
         try await startNetwork(config.mesh, cidr, config.peers)
+        try Task.checkCancellation()
         guard account?.accessToken == token, pairing == nil, !accountBroadcasting else { throw CancellationError() }
         bootstrap = config
         localIP = String(cidr.prefix { $0 != "/" })
@@ -305,7 +351,11 @@ final class DeskStore: ObservableObject {
 
     func refresh() async throws {
         guard account != nil, pairing == nil else { return }
-        if bootstrap == nil { try await joinAccountNetwork() }
+        try await ensureAccountNetwork()
+        try await fetchDevices()
+    }
+
+    private func fetchDevices() async throws {
         let token = try await accessToken()
         let revision = deviceRevision
         let rows: [Device] = try await Core.call("devices", ["token": token])
@@ -315,7 +365,7 @@ final class DeskStore: ObservableObject {
             return
         }
         setDevices(rows)
-        networkIssue = meshIssue
+        if bootstrap != nil { networkIssue = meshIssue }
     }
 
     func move(_ id: String, to target: String) async throws {
@@ -361,6 +411,7 @@ final class DeskStore: ObservableObject {
     }
 
     func signOut(revoke: Bool = true) async throws {
+        cancelNetworkStartup()
         let old = account
         let id = deviceID
         stopHost()
@@ -436,7 +487,7 @@ final class DeskStore: ObservableObject {
                     let due = Date() >= nextHeartbeat
                     if due {
                         nextHeartbeat = Date().addingTimeInterval(30)
-                        if bootstrap == nil { try await joinAccountNetwork() }
+                        try await ensureAccountNetwork()
                         try await heartbeat()
                     }
                     // iOS sharing can start and end between two device heartbeats.
@@ -629,6 +680,7 @@ final class DeskStore: ObservableObject {
     }
 
     func probe(_ device: Device) async throws {
+        try await ensureAccountNetwork()
         let target = directRoutes?.target(for: device)
         guard let bootstrap, remote == nil, pairing == nil, !controlled, !device.isIOS, device.id != deviceID,
               device.isOnline(at: Date().timeIntervalSince1970, lan: target) else {
@@ -679,7 +731,7 @@ final class DeskStore: ObservableObject {
     #endif
 
     func connect(_ device: Device, viewOnly: Bool = false) async throws {
-        if bootstrap == nil, account != nil, pairing == nil { try await joinAccountNetwork() }
+        if account != nil, pairing == nil { try await ensureAccountNetwork() }
         let target = directRoutes?.target(for: device)
         guard let bootstrap, device.canConnect(myID: deviceID, now: Date().timeIntervalSince1970, lan: target) else {
             throw DeskError("设备暂不可连接，请确认对方已开启共享并刷新列表")
@@ -757,6 +809,7 @@ final class DeskStore: ObservableObject {
         let id = deviceID
         // ReplayKit can outlive the app. Only one mesh may own the account IP,
         // and the capture process always runs it in P2P-only mode.
+        cancelNetworkStartup()
         await mesh.stop()
         bootstrap = nil
         nextHeartbeat = .distantPast
@@ -814,6 +867,7 @@ final class DeskStore: ObservableObject {
     func setSharing(_ enabled: Bool) async throws {
         guard pairing == nil, remote == nil else { return }
         if enabled {
+            if account != nil { try await ensureAccountNetwork() }
             guard account == nil || bootstrap != nil else { throw DeskError("尚未加入账号网络") }
             try await startHost(bootstrap?.mesh)
         } else { stopHost() }

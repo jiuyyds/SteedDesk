@@ -6,6 +6,8 @@ import Security
 enum Keychain {
     private static let savedLogin = "hasSavedLogin"
 
+    static var hasSavedLogin: Bool { UserDefaults.standard.bool(forKey: savedLogin) }
+
     private static var item: [String: Any] {
         [kSecClass as String: kSecClassGenericPassword,
          kSecAttrService as String: Bundle.main.bundleIdentifier ?? "men.xiaojiu.deskkite",
@@ -13,7 +15,7 @@ enum Keychain {
     }
 
     static func load() throws -> String? {
-        guard UserDefaults.standard.bool(forKey: savedLogin) else { return nil }
+        guard hasSavedLogin else { return nil }
         var query = item
         query[kSecReturnData as String] = true
         var value: CFTypeRef?
@@ -30,7 +32,7 @@ enum Keychain {
 
     static func save(_ token: String?) throws {
         guard let token else {
-            guard UserDefaults.standard.bool(forKey: savedLogin) else { return }
+            guard hasSavedLogin else { return }
             UserDefaults.standard.removeObject(forKey: savedLogin)
             let status = SecItemDelete(item as CFDictionary)
             guard status == errSecSuccess || status == errSecItemNotFound else {

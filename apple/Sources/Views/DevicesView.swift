@@ -46,7 +46,7 @@ struct DevicesView: View {
                     }.buttonStyle(.bordered)
                 }
                 #if os(macOS)
-                SharingControl()
+                if !store.restoringLogin { SharingControl() }
                 #else
                 Button {
                     store.perform("正在准备屏幕共享") { try await store.shareAccountScreen() }
@@ -61,7 +61,7 @@ struct DevicesView: View {
                     QualityMenu()
                 }
                 if store.devices.isEmpty {
-                    emptyState
+                    if !store.restoringLogin { emptyState }
                 } else {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 265), spacing: 16)], spacing: 16) {
                         ForEach(Array(store.devices.enumerated()), id: \.element.id) { slot, device in
@@ -70,7 +70,7 @@ struct DevicesView: View {
                     }
                 }
                 Divider()
-                LANPanel()
+                if !store.restoringLogin { LANPanel() }
             }
             .padding(22)
             .frame(maxWidth: 1100)
@@ -349,7 +349,7 @@ struct SettingsView: View {
             #if os(macOS)
             QuickConnectSettings(hotkeys: store.hotkeys, devices: store.devices)
             Section("共享本机") {
-                SharingControl()
+                if !store.restoringLogin { SharingControl() }
                 Toggle("允许其他账号的局域网设备发现这台 Mac", isOn: $store.lanDiscoverable)
                 Text("开启共享后，附近设备可以发起请求，每次都需你同意。关闭发现后，同账号设备仍可直连。")
                     .font(.caption).foregroundStyle(.secondary)

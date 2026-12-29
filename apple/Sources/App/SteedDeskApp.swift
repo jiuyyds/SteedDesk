@@ -47,7 +47,7 @@ private struct DeskRoot: View {
                     }.id(remote.id)
                 } else if let limit = store.deviceLimit {
                     DeviceReplacementView(limit: limit)
-                } else if store.account == nil {
+                } else if store.account == nil && !store.restoringLogin {
                     if store.page == .pairing {
                         DeskNavigation { PairingView().navigationTitle("临时协助") }
                     } else { LoginView() }
@@ -55,10 +55,18 @@ private struct DeskRoot: View {
                     dashboard
                 }
             }
-            .disabled(store.activity != nil)
-            if let title = store.activity {
+            .disabled(store.activity != nil || store.restoringLogin)
+            if store.activity != nil || store.restoreIssue != nil {
                 VStack(spacing: 14) {
-                    ProgressView(title)
+                    if let title = store.activity {
+                        ProgressView(title)
+                    } else if let issue = store.restoreIssue {
+                        Text(issue).multilineTextAlignment(.center)
+                        HStack {
+                            Button("重试") { store.restore() }
+                            Button("退出登录", role: .destructive) { store.forgetSavedLogin() }
+                        }.buttonStyle(.bordered)
+                    }
                     if store.waitingLAN {
                         Button("取消请求", role: .cancel, action: store.cancelLAN)
                             .buttonStyle(.bordered)
