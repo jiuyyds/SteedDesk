@@ -32,7 +32,7 @@ final class ViewerMousePad: UIVisualEffectView {
     }
 
     var onAction: ((Action) -> Void)?
-    var onTrackpadEnabled: (() -> Void)?
+    var onTrackpadChanged: ((Bool) -> Void)?
     private var origin: CGPoint?
     private let left = UIButton(type: .system)
     private let right = UIButton(type: .system)
@@ -194,9 +194,14 @@ final class ViewerMousePad: UIVisualEffectView {
     }
 
     @objc private func toggleTrackpad() {
-        trackpad.isSelected.toggle()
-        trackpad.accessibilityHint = trackpadEnabled ? "恢复轻点画面直接定位指针" : "开启触控板，在画面任意位置滑动来移动指针"
-        if trackpadEnabled { onTrackpadEnabled?() }
+        setTrackpadEnabled(!trackpadEnabled)
+    }
+
+    func setTrackpadEnabled(_ enabled: Bool) {
+        guard enabled != trackpadEnabled else { return }
+        trackpad.isSelected = enabled
+        trackpad.accessibilityHint = trackpadEnabled ? "恢复单指拖动平移画面" : "开启触控板，在画面任意位置滑动来移动指针"
+        onTrackpadChanged?(trackpadEnabled)
     }
 
     @objc private func activate(_ sender: UIButton, event: UIEvent?) {

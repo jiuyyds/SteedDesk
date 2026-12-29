@@ -63,7 +63,10 @@ enum IOSSurfaceTests {
     }
 
     static func localPointer() {
-        let pointer = ViewerPointerOverlay()
+        let pointer = ViewerPointerOverlay(idiom: .phone)
+        let tablet = ViewerPointerOverlay(idiom: .pad)
+        precondition(abs(pointer.layer.frame.width - 7.5) < 0.01 && tablet.layer.frame.width == 15)
+        precondition(pointer.layer.anchorPoint == .zero && tablet.layer.anchorPoint == .zero)
         let parent = CALayer()
         parent.addSublayer(pointer.layer)
         var viewport = ViewerViewport()
@@ -104,6 +107,8 @@ enum IOSSurfaceTests {
         canvas.session = session
         view.addSubview(canvas)
         defer { canvas.removeFromSuperview(); session.stop() }
+        canvas.update(mouse: false, fitRequest: 0)
+        precondition(canvas.trackpadEnabled, "Control starts in pointer mode before the panel opens")
         canvas.update(mouse: true, fitRequest: 0)
         canvas.layoutIfNeeded()
         let pad = canvas.subviews.compactMap { $0 as? ViewerMousePad }.first!
@@ -115,12 +120,15 @@ enum IOSSurfaceTests {
         }
         let controls = buttons(in: pad)
         let trackpad = controls.first { $0.accessibilityLabel == "移动指针" }!
-        precondition(!trackpad.isSelected)
-        session.receiveControl(#"{"type":"pointer_position","id":1,"x":160,"y":180,"width":640,"height":360}"#)
+        precondition(trackpad.isSelected && canvas.trackpadEnabled)
+        session.receiveControl(#"{"type":"pointer_position","id":2,"x":160,"y":180,"width":640,"height":360}"#)
         precondition(session.position == CGPoint(x: 0.25, y: 0.5))
         trackpad.sendActions(for: .touchUpInside)
+        canvas.update(mouse: true, fitRequest: 0)
+        precondition(!canvas.trackpadEnabled)
+        trackpad.sendActions(for: .touchUpInside)
         precondition(actions.isEmpty && pad.trackpadEnabled, "Entering trackpad mode must not click the remote desktop")
-        session.receiveControl(#"{"type":"pointer_position","id":2,"x":320,"y":90,"width":640,"height":360}"#)
+        session.receiveControl(#"{"type":"pointer_position","id":3,"x":320,"y":90,"width":640,"height":360}"#)
         precondition(session.position == CGPoint(x: 0.5, y: 0.25), "Recheck the host cursor on activation")
         canvas.update(mouse: true, fitRequest: 0)
         precondition(trackpad.isSelected && trackpad.configuration?.title == "移动指针")
@@ -160,6 +168,7 @@ enum IOSSurfaceTests {
         session.receiveControl(#"{"type":"text_focus","id":1,"editable":true}"#)
         canvas.update(mouse: false, fitRequest: 0)
         precondition(pad.superview == nil)
+        precondition(canvas.trackpadEnabled, "Opening the keyboard preserves pointer mode")
         precondition(!left.isSelected && !hold.isSelected && actions.last == .drag(false))
         let field = canvas.subviews.compactMap { $0 as? ViewerTextField }.first!
         precondition(field.isFirstResponder)
@@ -169,15 +178,18 @@ enum IOSSurfaceTests {
         precondition(field.superview == nil && canvas.isFirstResponder)
         canvas.update(mouse: true, fitRequest: 0)
         let restored = canvas.subviews.compactMap { $0 as? ViewerMousePad }.first!
-        precondition(restored.trackpadEnabled && trackpad.isSelected, "Opening the keyboard must not exit trackpad mode")
+        precondition(restored.trackpadEnabled && trackpad.isSelected, "Reopening the panel must enable trackpad mode")
+        precondition(canvas.trackpadEnabled)
         let terminal = UITextField(frame: CGRect(x: 20, y: 64, width: 200, height: 32))
         view.addSubview(terminal)
         precondition(terminal.becomeFirstResponder())
         canvas.update(mouse: false, fitRequest: 0)
+        precondition(canvas.trackpadEnabled, "Closing the mouse panel preserves pointer mode")
         precondition(terminal.isFirstResponder, "Telemetry must not steal keyboard focus from a sheet")
         terminal.removeFromSuperview()
         session.receiveControl(#"{"type":"hello","view_only":true}"#)
         canvas.update(mouse: true, fitRequest: 0)
+        precondition(!canvas.trackpadEnabled)
         precondition(!canvas.isFirstResponder && !canvas.subviews.contains { $0 is ViewerMousePad })
     }
 }

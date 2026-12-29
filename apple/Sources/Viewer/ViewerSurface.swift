@@ -128,7 +128,7 @@ struct ViewerSurface: NSViewRepresentable {
 final class ViewerPointerOverlay {
     let layer = CAShapeLayer()
 
-    init() {
+    init(idiom: UIUserInterfaceIdiom) {
         let arrow = CGMutablePath()
         arrow.addLines(between: [
             .zero, CGPoint(x: 0, y: 17), CGPoint(x: 4.5, y: 13),
@@ -138,6 +138,10 @@ final class ViewerPointerOverlay {
         arrow.closeSubpath()
         layer.bounds = CGRect(x: 0, y: 0, width: 15, height: 22)
         layer.anchorPoint = .zero
+        if idiom == .phone {
+            // Scale around the arrow tip so the click stays on the same remote pixel.
+            layer.setAffineTransform(CGAffineTransform(scaleX: 0.5, y: 0.5))
+        }
         layer.path = arrow
         layer.fillColor = UIColor.white.cgColor
         layer.strokeColor = UIColor.black.cgColor
@@ -186,7 +190,7 @@ struct ViewerSurface: UIViewRepresentable {
         view.update(mouse: mouse, fitRequest: fitRequest)
     }
 
-    final class Canvas: UIView, UIGestureRecognizerDelegate {
+    final class Canvas: UIView, UIGestureRecognizerDelegate, UIPointerInteractionDelegate {
         weak var session: ViewerSession? {
             didSet {
                 if oldValue?.layer.superlayer === video.layer {
@@ -204,14 +208,15 @@ struct ViewerSurface: UIViewRepresentable {
             }
         }
         private let video = UIView()
-        private let pointer = ViewerPointerOverlay()
+        private let pointer = ViewerPointerOverlay(idiom: UIDevice.current.userInterfaceIdiom)
+        private lazy var systemPointer = UIPointerInteraction(delegate: self)
+        private var hiddenPointerRect = CGRect.zero
         private var viewport = ViewerViewport()
         private var fitRequest = 0
         private var wasControllable = false
         private var field: ViewerTextField?
         private var pad: ViewerMousePad?
-        private var trackpadEnabled: Bool { pad?.trackpadEnabled == true }
-        private var tapUsesTrackpad = false
+        var trackpadEnabled: Bool { session?.canControl == true && (pad?.trackpadEnabled ?? true) }
         private var dragging = false
         private var holdPoint: CGPoint?
         private let pan = ViewerPointerPan()
@@ -222,6 +227,7 @@ struct ViewerSurface: UIViewRepresentable {
             clipsToBounds = true
             video.isMultipleTouchEnabled = true
             video.layer.addSublayer(pointer.layer)
+            video.addInteraction(systemPointer)
             addSubview(video)
             installGestures()
         }
@@ -239,6 +245,7 @@ struct ViewerSurface: UIViewRepresentable {
         func update(mouse: Bool, fitRequest: Int) {
             guard let session else { return }
             let restoreFocus = !wasControllable || field != nil
+            if !wasControllable && session.canControl && !mouse { session.requestPointerPosition() }
             wasControllable = session.canControl
             if self.fitRequest != fitRequest {
                 self.fitRequest = fitRequest
@@ -248,16 +255,19 @@ struct ViewerSurface: UIViewRepresentable {
                 if pad?.superview == nil {
                     let panel = pad ?? ViewerMousePad(delegate: self)
                     panel.onAction = { [weak self] in self?.mouseAction($0) }
-                    panel.onTrackpadEnabled = { [weak session] in session?.requestPointerPosition() }
+                    panel.onTrackpadChanged = { [weak self] enabled in
+                        self?.updatePointer()
+                        if enabled { self?.session?.requestPointerPosition() }
+                    }
                     pad = panel
                     addSubview(panel)
-                    session.requestPointerPosition()
+                    if panel.trackpadEnabled { session.requestPointerPosition() }
+                    else { panel.setTrackpadEnabled(true) }
                 }
             } else if let pad {
                 pad.setHoldingLeft(false)
                 if dragging && pad.superview != nil { endDrag() }
                 pad.removeFromSuperview()
-                // Hiding the controls (including for the keyboard) must not restore direct touch.
                 if !session.canControl { self.pad = nil }
             }
             if session.canControl && session.keyboardVisible {
@@ -309,6 +319,22 @@ struct ViewerSurface: UIViewRepresentable {
         private func updatePointer() {
             pointer.update(visible: session?.showsLocalPointer == true,
                            point: session?.position ?? .zero, viewport: viewport)
+            let hide = !pointer.layer.isHidden && session?.canControl == true && !trackpadEnabled
+            let rect = hide ? viewport.frame.intersection(video.bounds) : .zero
+            if hiddenPointerRect != rect {
+                hiddenPointerRect = rect
+                systemPointer.invalidate()
+            }
+        }
+
+        func pointerInteraction(_ interaction: UIPointerInteraction, regionFor request: UIPointerRegionRequest,
+                                defaultRegion: UIPointerRegion) -> UIPointerRegion? {
+            guard hiddenPointerRect.contains(request.location) else { return nil }
+            return UIPointerRegion(rect: hiddenPointerRect, identifier: nil)
+        }
+
+        func pointerInteraction(_ interaction: UIPointerInteraction, styleFor region: UIPointerRegion) -> UIPointerStyle? {
+            hiddenPointerRect.isEmpty ? nil : .hidden()
         }
 
         private func hardware(_ presses: Set<UIPress>, down: Bool) {
@@ -370,12 +396,9 @@ struct ViewerSurface: UIViewRepresentable {
 
         func gestureRecognizer(_ gesture: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
             guard let tap = gesture as? UITapGestureRecognizer else { return true }
-            // A mode switch can occur while UIKit waits for a possible second tap.
-            if tap.view === video {
-                if pad?.holdingLeft == true && tap.numberOfTouchesRequired == 1 && tap.buttonMaskRequired == .primary {
-                    return false
-                }
-                tapUsesTrackpad = trackpadEnabled
+            if tap.view === video, pad?.holdingLeft == true,
+               tap.numberOfTouchesRequired == 1, tap.buttonMaskRequired == .primary {
+                return false
             }
             guard tap.numberOfTapsRequired == 2 else { return true }
             // Forward modified clicks immediately, before the remote key-up can overtake them.
@@ -416,24 +439,25 @@ struct ViewerSurface: UIViewRepresentable {
             trackpadEnabled ? session?.position : viewport.normalized(location)
         }
 
-        private func click(_ button: UInt8, at point: CGPoint?, count: Int = 1) {
-            guard let point else { return }
+        private func click(_ button: UInt8, at location: CGPoint, count: Int = 1) {
+            guard let session else { return }
             if canBecomeFirstResponder && !isFirstResponder { becomeFirstResponder() }
-            session?.click(button, at: point, count: count)
+            let point = viewport.clickPoint(at: location, cursor: session.position)
+            if point != session.position { session.move(point, force: true) }
+            session.click(button, at: point, count: count)
         }
 
         @objc private func click(_ gesture: UITapGestureRecognizer) {
             guard pad?.holdingLeft != true else { return }
-            let point = tapUsesTrackpad ? session?.position : viewport.normalized(gesture.location(in: self))
-            click(0, at: point, count: gesture.numberOfTapsRequired)
+            click(0, at: gesture.location(in: self), count: gesture.numberOfTapsRequired)
         }
 
         @objc private func contextClick(_ gesture: UITapGestureRecognizer) {
-            click(2, at: inputPoint(at: gesture.location(in: self)))
+            click(2, at: gesture.location(in: self))
         }
 
         @objc private func hold(_ gesture: UILongPressGestureRecognizer) {
-            if gesture.state == .began { holdPoint = inputPoint(at: gesture.location(in: self)) }
+            if gesture.state == .began { holdPoint = gesture.location(in: self) }
             if gesture.state == .ended, let holdPoint { click(2, at: holdPoint) }
         }
 

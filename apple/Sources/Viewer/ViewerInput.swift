@@ -313,6 +313,10 @@ struct ViewerViewport {
         frame.origin.y = limit(frame.minY, bounds.minY, (visibleBottom ?? bounds.maxY) - frame.height)
     }
 
+    func clickPoint(at location: CGPoint, cursor: CGPoint) -> CGPoint {
+        normalized(location) ?? cursor
+    }
+
     func normalized(_ location: CGPoint, clamp: Bool = false) -> CGPoint? {
         ViewerInput.normalized(location, in: frame, video: frame.size, clamp: clamp)
     }
