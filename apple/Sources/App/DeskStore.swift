@@ -31,7 +31,9 @@ final class DeskStore: ObservableObject {
     @Published var error: String?
     @Published private(set) var activity: String?
     @Published private(set) var account: Account?
-    @Published private(set) var devices: [Device] = []
+    private var accountDevices: [Device] = []
+    @Published private(set) var deviceOrder = DeviceOrder([], myID: "", now: 0, routes: nil)
+    var devices: [Device] { deviceOrder.devices }
     @Published private(set) var deviceLimit: DeviceLimit?
     @Published private(set) var probes: [String: SpeedProbe] = [:]
     let updates = DeskUpdates()
@@ -43,11 +45,16 @@ final class DeskStore: ObservableObject {
     @Published private(set) var localIP = ""
     @Published private(set) var networkIssue: String?
     @Published private(set) var sharing = false
-    @Published private(set) var lan = LANState.empty
+    @Published private(set) var lan = LANState.empty {
+        didSet { refreshDeviceOrder() }
+    }
     @Published private(set) var scanningLAN = false
     @Published private(set) var waitingLAN = false
     @Published var preferLAN = UserDefaults.standard.object(forKey: "preferLAN") as? Bool ?? true {
-        didSet { UserDefaults.standard.set(preferLAN, forKey: "preferLAN") }
+        didSet {
+            UserDefaults.standard.set(preferLAN, forKey: "preferLAN")
+            refreshDeviceOrder()
+        }
     }
     var directRoutes: LANState? { preferLAN ? lan : nil }
     @Published var lanDiscoverable = UserDefaults.standard.object(forKey: "lanDiscoverable") as? Bool ?? true {
@@ -337,9 +344,15 @@ final class DeskStore: ObservableObject {
         networkIssue = meshIssue
     }
 
+    private func refreshDeviceOrder(rowsChanged: Bool = false) {
+        let order = DeviceOrder(accountDevices, myID: deviceID, now: Date().timeIntervalSince1970, routes: directRoutes)
+        if rowsChanged || order.onlineIDs != deviceOrder.onlineIDs { deviceOrder = order }
+    }
+
     private func setDevices(_ rows: [Device]) {
         deviceRevision += 1
-        devices = rows
+        accountDevices = rows
+        refreshDeviceOrder(rowsChanged: true)
         probes = probes.filter { id, _ in rows.contains { $0.id == id } }
         if let current = rows.first(where: { $0.id == deviceID }), name != current.deviceName {
             setName(current.deviceName)
@@ -369,7 +382,7 @@ final class DeskStore: ObservableObject {
     }
 
     func move(_ id: String, to target: String) async throws {
-        guard let ids = devices.moving(id, to: target) else { return }
+        guard deviceOrder.sameGroup(id, target), let ids = accountDevices.moving(id, to: target) else { return }
         let token = try await accessToken()
         let rows: [Device] = try await Core.call("reorder", ["token": token, "device_ids": ids])
         guard account?.accessToken == token else { return }
@@ -381,7 +394,7 @@ final class DeskStore: ObservableObject {
         let token = try await accessToken()
         let _: Bool = try await Core.call("delete", ["token": token, "id": device.id])
         guard account?.accessToken == token else { return }
-        setDevices(devices.filter { $0.id != device.id })
+        setDevices(accountDevices.filter { $0.id != device.id })
     }
 
     func rename(_ device: Device, to value: String) async throws {
@@ -391,7 +404,7 @@ final class DeskStore: ObservableObject {
         let token = try await accessToken()
         let updated: Device = try await Core.call("update", ["token": token, "id": device.id, "name": trimmed])
         guard account?.accessToken == token else { return }
-        setDevices(devices.map { $0.id == updated.id ? updated : $0 })
+        setDevices(accountDevices.map { $0.id == updated.id ? updated : $0 })
     }
 
     func update(name value: String? = nil) async throws {
@@ -407,7 +420,7 @@ final class DeskStore: ObservableObject {
         let updated: Device = try await Core.call("update", fields)
         guard id == deviceID else { return }
         needsSharingSync = sharing != allow
-        setDevices(devices.map { $0.id == updated.id ? updated : $0 })
+        setDevices(accountDevices.map { $0.id == updated.id ? updated : $0 })
     }
 
     func signOut(revoke: Bool = true) async throws {
@@ -502,6 +515,8 @@ final class DeskStore: ObservableObject {
             catch {
                 if account != nil || pairing != nil { networkIssue = error.localizedDescription }
             }
+            // Heartbeats can expire even while a refresh is failing.
+            if !accountDevices.isEmpty { refreshDeviceOrder() }
             try? await Task.sleep(nanoseconds: pairing == nil ? 2_000_000_000 : 3_000_000_000)
         }
     }

@@ -163,6 +163,29 @@ struct Device: Decodable, Identifiable {
     }
 }
 
+struct DeviceOrder {
+    let devices: [Device]
+    let onlineIDs: Set<String>
+
+    init(_ rows: [Device], myID: String, now: TimeInterval, routes: LANState?) {
+        var online = [Device]()
+        var offline = [Device]()
+        for device in rows {
+            if device.id == myID || device.isOnline(at: now, lan: routes?.target(for: device)) {
+                online.append(device)
+            } else {
+                offline.append(device)
+            }
+        }
+        devices = online + offline
+        onlineIDs = Set(online.map(\.id))
+    }
+
+    func sameGroup(_ source: String, _ target: String) -> Bool {
+        onlineIDs.contains(source) == onlineIDs.contains(target)
+    }
+}
+
 extension Array where Element == Device {
     // Slots are positions in the full server response, including this device.
     func moving(_ id: String, to target: String) -> [String]? {

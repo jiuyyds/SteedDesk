@@ -68,6 +68,15 @@ struct ClientTests {
             let devices = error.limit!.devices
             precondition(devices.map(\.id) == ["pc", "me", "phone"])
             precondition(!devices[2].isOnline(at: 25))
+            let mixed = [devices[2], devices[0], devices[1], row]
+            let order = DeviceOrder(mixed, myID: "me", now: 311, routes: nil)
+            precondition(order.devices.map(\.id) == ["me", "phone", "pc", "1"])
+            precondition(order.onlineIDs == ["me"])
+            precondition(order.sameGroup("phone", "pc") && !order.sameGroup("me", "pc"))
+            let expired = DeviceOrder(mixed, myID: "me", now: 500, routes: nil)
+            precondition(expired.onlineIDs == ["me"], "Local device stays online")
+            let recent = DeviceOrder(mixed, myID: "me", now: 25, routes: nil)
+            precondition(recent.devices.map(\.id) == ["pc", "me", "1", "phone"])
             precondition(devices.moving("pc", to: "phone") == ["me", "phone", "pc"])
             precondition(devices.moving("phone", to: "pc") == ["phone", "pc", "me"])
             precondition(devices.moving("missing", to: "me") == nil)
@@ -87,7 +96,9 @@ struct ClientTests {
         precondition(lan.ips == ["192.168.1.5", "192.168.1.6"])
         precondition(lan.gatewayPort == 48192)
         precondition(offline.canControl(myID: "3", now: 500, lan: lan))
+        precondition(DeviceOrder([offline], myID: "3", now: 500, routes: nearby).onlineIDs == ["1"])
         offline.isOffline = true
+        precondition(DeviceOrder([offline], myID: "3", now: 500, routes: nearby).onlineIDs.isEmpty)
         precondition(!offline.canControl(myID: "3", now: 500, lan: lan))
         precondition(mobile.canConnect(myID: "3", now: 500, lan: lan))
         precondition(!mobile.canControl(myID: "3", now: 500, lan: lan))

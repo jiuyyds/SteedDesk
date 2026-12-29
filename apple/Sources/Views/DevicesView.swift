@@ -163,7 +163,8 @@ private struct DeviceCard: View {
     @available(iOS 16, *)
     private var managedCard: some View {
         card.dropDestination(for: DeviceDrag.self) { items, _ in
-            guard let source = items.first?.localID, source != device.id else { return false }
+            guard let source = items.first?.localID, source != device.id,
+                  store.deviceOrder.sameGroup(source, device.id) else { return false }
             move(source, to: device.id)
             return true
         } isTargeted: { targeted = $0 }
@@ -178,13 +179,13 @@ private struct DeviceCard: View {
         TimelineView(.periodic(from: .now, by: 10)) { clock in
             let now = clock.date.timeIntervalSince1970
             let lan = store.directRoutes?.target(for: device)
-            let online = isLocal || device.isOnline(at: now, lan: lan)
+            let online = store.deviceOrder.onlineIDs.contains(device.id)
             let enabled = !store.controlled && device.canConnect(myID: store.deviceID, now: now, lan: lan)
             VStack(alignment: .leading, spacing: 14) {
                 HStack(spacing: 10) {
                     reorderHandle
                         .accessibilityLabel("设备 \(slot + 1)，拖动以排序")
-                        .help("拖到其他设备上调整顺序")
+                        .help("拖到在线状态相同的设备上调整顺序")
                     Image(systemName: icon).font(.title2)
                         .frame(width: 38, height: 38).foregroundStyle(.blue)
                         .background(.blue.opacity(0.09), in: RoundedRectangle(cornerRadius: 10))
@@ -258,11 +259,11 @@ private struct DeviceCard: View {
     private var managementMenu: some View {
         Menu {
             Button("重命名", action: rename)
-            if store.devices.indices.contains(slot - 1) {
+            if store.devices.indices.contains(slot - 1), store.deviceOrder.sameGroup(device.id, store.devices[slot - 1].id) {
                 let previous = store.devices[slot - 1].id
                 Button("向前移动") { move(device.id, to: previous) }
             }
-            if store.devices.indices.contains(slot + 1) {
+            if store.devices.indices.contains(slot + 1), store.deviceOrder.sameGroup(device.id, store.devices[slot + 1].id) {
                 let next = store.devices[slot + 1].id
                 Button("向后移动") { move(device.id, to: next) }
             }
