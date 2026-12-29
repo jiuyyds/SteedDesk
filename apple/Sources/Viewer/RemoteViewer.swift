@@ -333,7 +333,7 @@ struct RemoteViewer: View {
             Button("→") { session.chord([39]) }
         }
         Divider()
-        if session.features.windowsShortcuts {
+        if session.features.windowsHost {
             Button("Ctrl + C") { session.chord([0xa2, 67]) }
             Button("Ctrl + X") { session.chord([0xa2, 88]) }
             Button("Ctrl + V") { session.chord([0xa2, 86]) }

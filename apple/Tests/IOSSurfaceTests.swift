@@ -17,6 +17,51 @@ enum IOSSurfaceTests {
         }
     }
 
+    static func cursorNegotiation() {
+        for route in ["lan", "p2p", "relay"] {
+            let host = route == "lan" ? "192.168.1.2" : "127.0.0.1"
+            let url = "ws://\(host):48191/stream?secret=x&route=\(route)&local_cursor=0"
+            for suffix in ["", "&view_only=1"] {
+                let request = ViewerEndpoint(URL(string: url + suffix)!)!.streamRequestURL
+                let items = URLComponents(url: request, resolvingAgainstBaseURL: false)!.queryItems!
+                let values = items.filter { $0.name == "local_cursor" }.compactMap(\.value)
+                precondition(values == ["1"], "Request a cursor on \(route)\(suffix)")
+                if !suffix.isEmpty {
+                    precondition(!items.contains { $0.name == "split_control" || $0.name == "video_ack" })
+                }
+            }
+        }
+
+        let session = ViewerSession(url: URL(string: "ws://127.0.0.1:48191/stream?secret=x&route=p2p")!)
+        defer { session.stop() }
+        session.receiveControl(#"{"type":"hello","local_cursor":true,"cursor_in_video":false}"#)
+        session.receiveControl(#"{"type":"pointer_position","id":1,"follow":true,"x":240,"y":90,"width":320,"height":180}"#)
+        precondition(session.showsLocalPointer && session.position == CGPoint(x: 0.75, y: 0.5))
+        session.receiveControl(#"{"type":"cursor_state","cursor_in_video":true}"#)
+        session.click(0, at: CGPoint(x: 0.3, y: 0.5))
+        precondition(!session.showsLocalPointer, "Do not duplicate the captured cursor on click")
+    }
+
+    static func legacyCursor() {
+        let session = ViewerSession(url: URL(string: "ws://127.0.0.1:48191/stream?secret=x&route=relay")!)
+        defer { session.stop() }
+        session.receiveControl(#"{"type":"hello","encoder":"Media Foundation"}"#)
+        precondition(session.showsLocalPointer && session.position == CGPoint(x: 0.5, y: 0.5),
+                     "Older Windows hosts can omit both the cursor and its position")
+        var redraws = 0
+        session.onPointerChanged = { redraws += 1 }
+        session.move(CGPoint(x: 0.2, y: 0.6))
+        precondition(redraws == 1 && session.showsLocalPointer && session.position == CGPoint(x: 0.2, y: 0.6))
+        session.receiveControl(#"{"type":"hello","platform":"windows","cursor_in_video":true}"#)
+        precondition(!session.showsLocalPointer)
+        session.receiveControl(#"{"type":"hello","encoder":"VideoToolbox"}"#)
+        session.click(0, at: .zero)
+        precondition(!session.showsLocalPointer, "Older Mac hosts already capture the cursor")
+        session.receiveControl(#"{"type":"hello"}"#)
+        session.click(0, at: .zero)
+        precondition(!session.showsLocalPointer, "An unidentified host may already include its cursor")
+    }
+
     static func localPointer() {
         let pointer = ViewerPointerOverlay()
         let parent = CALayer()
@@ -50,6 +95,8 @@ enum IOSSurfaceTests {
 
     static func run(in view: UIView) {
         latencyUpdates()
+        cursorNegotiation()
+        legacyCursor()
         localPointer()
         let session = ViewerSession(url: URL(string: "ws://127.0.0.1:48191/stream?secret=x")!)
         session.receiveControl(#"{"type":"hello","supports_text_input":true}"#)

@@ -625,7 +625,7 @@ async fn handle_stream_client(
 
     let mut privacy_curtain: Option<PrivacyCurtainHandle> = None;
     let (priv_state_tx, mut priv_state_rx) = mpsc::unbounded_channel::<PrivacyStateEvent>();
-    let input_dispatcher = if view_only {
+    let pointer_dispatcher = if view_only && !options.local_cursor {
         None
     } else {
         let rect = Arc::clone(&capture_rect);
@@ -644,6 +644,8 @@ async fn handle_stream_client(
             },
         ))
     };
+    // Only controllers may enqueue input on the thread that samples the pointer.
+    let input_dispatcher = pointer_dispatcher.as_ref().filter(|_| !view_only);
     let focus_tx = ctrl_out_tx.clone();
     let focus_queries = text_focus::start(view_only, text_focus::detect, move |id, editable| {
         let _ = focus_tx.try_send(OutboundMsg::Text(ServerMessage::TextFocus { id, editable }));
@@ -688,7 +690,7 @@ async fn handle_stream_client(
                                     }
                                 }
                                 ControlCommand::QueryPointerPosition { id, follow } => {
-                                    if let Some(dispatcher) = &input_dispatcher {
+                                    if let Some(dispatcher) = &pointer_dispatcher {
                                         dispatcher.query_pointer_position(id, follow && options.local_cursor);
                                     }
                                 }
@@ -780,7 +782,7 @@ async fn handle_stream_client(
     }
 
     stop_flag.store(true, Ordering::SeqCst);
-    drop(input_dispatcher);
+    drop(pointer_dispatcher);
     drop(focus_queries);
     stop_active_audio(&active_audio);
     drop(privacy_curtain);

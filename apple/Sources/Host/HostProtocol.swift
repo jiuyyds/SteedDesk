@@ -29,7 +29,9 @@ struct HostOptions: Equatable {
         viewOnly = forceViewOnly || ["1", "true"].contains(query["view_only"]?.lowercased())
         self.directLAN = directLAN && !forceViewOnly
         videoAck = directLAN && !viewOnly && query["video_ack"] == "1"
-        localCursor = directLAN && !viewOnly && query["local_cursor"] == "1"
+        // A desktop viewer can follow the cursor without sending any input.
+        // Mobile broadcast servers force view-only and have no mouse to share.
+        localCursor = !forceViewOnly && query["local_cursor"] == "1"
         if let value = query["width"].flatMap(UInt32.init) { width = Int(value) }
         if let value = query["height"].flatMap(UInt32.init) { height = Int(value) }
         if let value = query["fps"].flatMap(UInt32.init) { fps = Int(value) }
@@ -44,9 +46,9 @@ struct HostOptions: Equatable {
         clamp()
     }
 
-    // Only hide the captured cursor when the controller can draw and move its own.
+    // Keep the captured cursor for clients that cannot draw it themselves.
     func showsCursor(inputAllowed: Bool, pointerLocked: Bool) -> Bool {
-        !(windowsController || localCursor) || viewOnly || !inputAllowed || pointerLocked
+        !(localCursor || (windowsController && !viewOnly)) || !inputAllowed || pointerLocked
     }
 
     mutating func update(_ command: HostCommand) {
@@ -109,11 +111,13 @@ struct HostCommand: Decodable {
     private(set) var pointer_locked: Bool?
 
     // A quality update can also carry cursor state. Keep only the video options for viewers.
-    static func decode(_ data: Data, viewOnly: Bool) -> HostCommand? {
+    static func decode(_ data: Data, viewOnly: Bool, localCursor: Bool = false) -> HostCommand? {
         guard var command = try? JSONDecoder().decode(Self.self, from: data) else { return nil }
         if command.type == "query_text_focus" || command.type == "query_pointer_position", command.id == nil { return nil }
         if viewOnly {
             switch command.type {
+            case "query_pointer_position" where localCursor:
+                break
             case "pong", "client_stats", "config", "request_keyframe", "fallback_h264":
                 command.pointer_locked = nil
             default: return nil

@@ -29,6 +29,7 @@ final class HostServer {
         var probeBytes = 0
         var socket = HostWebSocket()
         var viewOnly = false
+        var localCursor = false
         var pendingSends = 0
         var pendingBytes = 0
         #if os(macOS)
@@ -347,6 +348,7 @@ final class HostServer {
         let options = HostOptions(request.query, userAgent: request.headers["user-agent"] ?? "",
                                   forceViewOnly: viewOnly, directLAN: peer.route != nil)
         peer.viewOnly = options.viewOnly
+        peer.localCursor = options.localCursor
         #if os(macOS)
         if !peer.viewOnly, request.query["split_control"] == "1" {
             peer.controlToken = UUID().uuidString
@@ -478,7 +480,7 @@ final class HostServer {
             if frame.opcode == 1 || frame.opcode == 2, peer !== (control ?? stream) { continue }
             switch frame.opcode {
             case 1:
-                if let command = HostCommand.decode(frame.payload, viewOnly: peer.viewOnly) {
+                if let command = HostCommand.decode(frame.payload, viewOnly: peer.viewOnly, localCursor: peer.localCursor) {
                     onCommand?(command)
                 }
             #if os(macOS)

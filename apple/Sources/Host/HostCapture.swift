@@ -328,8 +328,9 @@ final class HostCapture: NSObject, SCStreamDelegate {
         guard active else { return }
         switch command.type {
         case "query_pointer_position":
-            guard video.readyForInput, !requested.viewOnly else { return }
-            pointerUpdates.query(command, canFollow: requested.localCursor && !cursorInVideo, server: server) {
+            let canFollow = requested.localCursor && !cursorInVideo
+            guard video.readyForInput, !requested.viewOnly || canFollow else { return }
+            pointerUpdates.query(command, canFollow: canFollow, server: server) {
                 [displayID] in
                 guard let cursor = CGEvent(source: nil)?.location else { return nil }
                 return (cursor, CGDisplayBounds(displayID))
@@ -405,7 +406,7 @@ final class HostCapture: NSObject, SCStreamDelegate {
         }
         server.sendJSON(["type": "ping", "ts_ms": now])
         // Accessibility access can be granted or revoked during a session.
-        if (requested.windowsController || requested.localCursor) && !requested.viewOnly { updateIfNeeded() }
+        if requested.localCursor || (requested.windowsController && !requested.viewOnly) { updateIfNeeded() }
         guard let applied else { return }
         let elapsedMS = max(1, Int(now - lastReport))
         lastReport = now

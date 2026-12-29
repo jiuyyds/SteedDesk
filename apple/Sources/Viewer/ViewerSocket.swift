@@ -56,10 +56,11 @@ struct ViewerEndpoint {
         if !viewOnly {
             parts.percentEncodedQueryItems?.append(URLQueryItem(name: "split_control", value: "1"))
             parts.percentEncodedQueryItems?.append(URLQueryItem(name: "video_ack", value: "1"))
-            #if os(iOS)
-            if isLAN { parts.percentEncodedQueryItems?.append(URLQueryItem(name: "local_cursor", value: "1")) }
-            #endif
         }
+        #if os(iOS)
+        // A desktop can send its pointer separately even on a read-only stream.
+        parts.percentEncodedQueryItems?.append(URLQueryItem(name: "local_cursor", value: "1"))
+        #endif
         return parts.url!
     }
 
@@ -203,7 +204,7 @@ final class ViewerSocket {
 struct ViewerFeatures {
     let terminal: Bool
     let privacyScreen: Bool
-    let windowsShortcuts: Bool
+    let windowsHost: Bool
     let textInput: Bool
 
     init(_ hello: [String: Any], viewOnly: Bool = false) {
@@ -212,9 +213,9 @@ struct ViewerFeatures {
         textInput = !viewOnly && hello["supports_text_input"] as? Bool == true
         // Original Windows hello has no platform. Earlier Mac hosts identified their encoder only.
         if let platform = hello["platform"] as? String {
-            windowsShortcuts = platform.lowercased() == "windows"
+            windowsHost = platform.lowercased() == "windows"
         } else {
-            windowsShortcuts = hello["encoder"] as? String != "VideoToolbox"
+            windowsHost = hello["encoder"] as? String != "VideoToolbox"
         }
     }
 }

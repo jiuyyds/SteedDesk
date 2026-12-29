@@ -17,6 +17,7 @@ struct ViewerTests {
         mouseViewport()
         pointerPosition()
         localCursor()
+        viewOnlyCursor()
         hostPointerMotion()
         keyboardViewport()
         modifiedClicks()
@@ -262,6 +263,28 @@ struct ViewerTests {
         precondition(!viewer.showsLocalPointer && viewer.hostFPS == nil && viewer.targetKbps == nil)
     }
 
+    @MainActor static func viewOnlyCursor() {
+        let stream = URL(string: "ws://127.0.0.1:48191/stream?secret=x&view_only=1&route=relay")!
+        let viewer = ViewerSession(url: stream)
+        defer { viewer.stop() }
+        viewer.receiveControl(#"{"type":"hello","local_cursor":true,"cursor_in_video":false}"#)
+        precondition(!viewer.canControl && !viewer.showsLocalPointer)
+        viewer.receiveControl(#"{"type":"pointer_position","id":1,"follow":true,"x":30,"y":10,"width":100,"height":50}"#)
+        precondition(viewer.showsLocalPointer && viewer.position == CGPoint(x: 0.3, y: 0.2),
+                     "A read-only desktop must show the host cursor")
+        viewer.move(.zero)
+        viewer.click(0, at: .zero)
+        precondition(viewer.position == CGPoint(x: 0.3, y: 0.2) && !viewer.canControl)
+        viewer.receiveControl(#"{"type":"pointer_position","id":1,"follow":true,"x":80,"y":20,"width":100,"height":50}"#)
+        precondition(viewer.position == CGPoint(x: 0.8, y: 0.4))
+        viewer.receiveControl(#"{"type":"cursor_state","cursor_in_video":true}"#)
+        precondition(!viewer.showsLocalPointer)
+        viewer.receiveControl(#"{"type":"hello","platform":"ios","local_cursor":true,"cursor_in_video":false}"#)
+        viewer.receiveControl(#"{"type":"pointer_position","id":2,"follow":true,"x":10,"y":5,"width":100,"height":50}"#)
+        precondition(!viewer.showsLocalPointer && viewer.position == CGPoint(x: 0.8, y: 0.4),
+                     "Phone broadcasts never have a mouse cursor")
+    }
+
     @MainActor static func hostPointerMotion() {
         let viewer = ViewerSession(url: URL(string: "ws://192.168.1.2:48191/stream?route=lan&secret=x")!)
         defer { viewer.stop() }
@@ -385,9 +408,9 @@ struct ViewerTests {
     static func commandShortcuts() {
         let windows = ViewerFeatures(["encoder": "Media Foundation"])
         let mac = ViewerFeatures(["platform": "macos"])
-        precondition(windows.windowsShortcuts && ViewerFeatures([:]).windowsShortcuts)
-        precondition(!mac.windowsShortcuts && !ViewerFeatures(["encoder": "VideoToolbox"]).windowsShortcuts)
-        precondition(ViewerFeatures(["platform": "windows", "encoder": "VideoToolbox"]).windowsShortcuts)
+        precondition(windows.windowsHost && ViewerFeatures([:]).windowsHost)
+        precondition(!mac.windowsHost && !ViewerFeatures(["encoder": "VideoToolbox"]).windowsHost)
+        precondition(ViewerFeatures(["platform": "windows", "encoder": "VideoToolbox"]).windowsHost)
 
         let controlDown = Data([0x13, 0xa2, 0, 1, 0]), controlUp = Data([0x13, 0xa2, 0, 0, 0])
         let leftDown = Data([0x13, 0x5b, 0, 1, 1]), leftUp = Data([0x13, 0x5b, 0, 0, 1])

@@ -124,6 +124,20 @@ struct HostTests {
         server.disconnect()
         await expectClosed(rebound)
         precondition(disconnects == 4)
+
+        let watching = socket(path + "&view_only=1&local_cursor=1")
+        let watchToken = try await read(watching, "hello")
+        precondition(watchToken == nil && !server.clipboardAllowed)
+        inputs.removeAll()
+        commands.removeAll()
+        try await watching.send(.data(key))
+        try await watching.send(.string(#"{"type":"query_text_focus","id":1}"#))
+        try await watching.send(.string(#"{"type":"query_pointer_position","id":2,"follow":true}"#))
+        try await watching.send(.string(#"{"type":"request_keyframe"}"#))
+        for _ in 0..<100 where commands.last != "request_keyframe" { try await Task.sleep(for: .milliseconds(10)) }
+        precondition(inputs.isEmpty && commands == ["query_pointer_position", "request_keyframe"],
+                     "A desktop viewer can follow the pointer without gaining input or focus access")
+        server.disconnect()
     }
 
     @MainActor static func macLANAddressChanges() async throws {
@@ -323,11 +337,16 @@ struct HostTests {
     }
 
     static func cursorVisibility() throws {
-        let touch = HostOptions(["local_cursor": "1"], directLAN: true)
-        precondition(!touch.windowsController && !touch.showsCursor(inputAllowed: true, pointerLocked: false))
-        precondition(touch.showsCursor(inputAllowed: false, pointerLocked: false))
-        let watching = HostOptions(["local_cursor": "1"], forceViewOnly: true, directLAN: true)
-        precondition(watching.showsCursor(inputAllowed: true, pointerLocked: false))
+        for lan in [true, false] {
+            let touch = HostOptions(["local_cursor": "1"], directLAN: lan)
+            precondition(!touch.windowsController && touch.localCursor && !touch.showsCursor(inputAllowed: true, pointerLocked: false),
+                         "A touch viewer can render the cursor on either route")
+            precondition(touch.showsCursor(inputAllowed: false, pointerLocked: false))
+            let desktop = HostOptions(["local_cursor": "1", "view_only": "1"], directLAN: lan)
+            precondition(desktop.viewOnly && desktop.localCursor && !desktop.showsCursor(inputAllowed: true, pointerLocked: false))
+        }
+        let broadcast = HostOptions(["local_cursor": "1"], forceViewOnly: true, directLAN: true)
+        precondition(broadcast.viewOnly && !broadcast.localCursor)
         var windows = HostOptions(["controller_os": "Windows", "view_only": "0"])
         precondition(!windows.showsCursor(inputAllowed: true, pointerLocked: false))
         precondition(windows.showsCursor(inputAllowed: false, pointerLocked: false))

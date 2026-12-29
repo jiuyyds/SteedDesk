@@ -154,7 +154,8 @@ impl StreamOptions {
                 .map(|s| s != "0" && !s.eq_ignore_ascii_case("false"))
                 .unwrap_or(true),
             view_only,
-            local_cursor: !view_only && params.get("local_cursor").is_some_and(|s| s == "1"),
+            // Drawing the host pointer is independent of permission to send input.
+            local_cursor: params.get("local_cursor").is_some_and(|s| s == "1"),
             res_locked: params.get("res_locked").map(|s| {
                 s == "1" || s.eq_ignore_ascii_case("true")
             }),
@@ -322,11 +323,16 @@ mod tests {
     }
 
     #[test]
-    fn local_cursor_requires_an_opted_in_controller() {
+    fn local_cursor_is_opt_in_and_preserves_view_only() {
         let options = |query| StreamOptions::from_query(&parse_query_params(query));
         assert!(options("local_cursor=1").local_cursor);
-        assert!(!options("view_only=1&local_cursor=1").local_cursor);
-        assert!(!options("view_only=TRUE&local_cursor=1").local_cursor);
+        for query in ["view_only=1&local_cursor=1", "view_only=TRUE&local_cursor=1"] {
+            let viewer = options(query);
+            assert!(viewer.view_only);
+            assert!(viewer.local_cursor);
+        }
+        assert!(!options("view_only=1").local_cursor);
+        assert!(!options("view_only=1&local_cursor=0").local_cursor);
         assert!(!options("").local_cursor);
     }
 

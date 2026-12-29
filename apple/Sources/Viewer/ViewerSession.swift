@@ -94,14 +94,16 @@ final class ViewerSession: ObservableObject {
     private var pointerQueryID: UInt32 = 0
     private var pointerQuery: (id: UInt32, following: Bool)?
     private var resumePointer: Task<Void, Never>?
-    private var localCursor = false
+    private var supportsCursorSync = false
     private var cursorInVideo = true
     private var pointerKnown = false
-    var showsLocalPointer: Bool { canControl && localCursor && !cursorInVideo && pointerKnown }
+    private var tracksPointer: Bool { supportsCursorSync && !cursorInVideo }
+    private var canQueryPointer: Bool { commandsReady && (!viewOnly || tracksPointer) }
+    var showsLocalPointer: Bool { commandsReady && !cursorInVideo && pointerKnown }
     var onPointerChanged: (() -> Void)?
     private(set) var position = CGPoint(x: 0.5, y: 0.5) {
         didSet {
-            guard localCursor && !cursorInVideo else { return }
+            guard !cursorInVideo else { return }
             pointerKnown = true
             onPointerChanged?()
         }
@@ -203,7 +205,7 @@ final class ViewerSession: ObservableObject {
                 self.incomingFrames = 0
                 self.incomingBytes = 0
                 // Older hosts answer once and ignore the request to follow movement.
-                if self.localCursor && !self.cursorInVideo && self.pointerQuery?.following != true
+                if self.tracksPointer && self.pointerQuery?.following != true
                     && now - self.lastMove > 0.6 {
                     self.requestPointerPosition()
                 }
@@ -310,7 +312,7 @@ final class ViewerSession: ObservableObject {
         releaseInput()
         cancelPointerQuery()
         setKeyboard(false)
-        localCursor = false
+        supportsCursorSync = false
         cursorInVideo = true
         pointerKnown = false
         onPointerChanged?()
@@ -361,7 +363,7 @@ final class ViewerSession: ObservableObject {
             guard onControl, control != nil else { return }
             hasSeparateControl = true
             flushVideoCommands()
-            if localCursor && !cursorInVideo { requestPointerPosition() }
+            if tracksPointer { requestPointerPosition() }
         case "hello":
             guard !onControl else { return }
             let phone = (info["platform"] as? String)?.lowercased() == "ios"
@@ -406,18 +408,29 @@ final class ViewerSession: ObservableObject {
             if !viewOnly, !connected, let endpoint { clipboard.open(endpoint) }
             #endif
             connected = true
-            localCursor = !viewOnly && info["local_cursor"] as? Bool == true
-            setCursorInVideo(!localCursor || info["cursor_in_video"] as? Bool != false)
+            supportsCursorSync = !phone && info["local_cursor"] as? Bool == true
+            let included = info["cursor_in_video"] as? Bool
+            var drawPointer = supportsCursorSync && included == false
+            #if os(iOS)
+            // Older Windows hosts omit the hardware cursor and send no cursor flags.
+            // Only a controller knows where its own touches put that cursor.
+            if !supportsCursorSync && !viewOnly && features.windowsHost {
+                let identified = info["platform"] != nil || !encoder.isEmpty
+                drawPointer = included == false || (included == nil && identified)
+            }
+            #endif
+            setCursorInVideo(!drawPointer)
             flushVideoCommands()
         case "cursor_state":
-            guard localCursor, let included = info["cursor_in_video"] as? Bool else { return }
+            // Even a legacy host can explicitly report that it now draws the cursor.
+            guard let included = info["cursor_in_video"] as? Bool, included || supportsCursorSync else { return }
             setCursorInVideo(included)
         case "pointer_position":
-            guard canControl, let id = info["id"] as? UInt32, id == pointerQuery?.id,
+            guard canQueryPointer, let id = info["id"] as? UInt32, id == pointerQuery?.id,
                   let x = info["x"] as? CGFloat, let y = info["y"] as? CGFloat,
                   let width = info["width"] as? CGFloat, let height = info["height"] as? CGFloat,
                   width > 0, height > 0, x >= 0, x < width, y >= 0, y < height else { return }
-            let following = localCursor && !cursorInVideo && info["follow"] as? Bool == true
+            let following = tracksPointer && info["follow"] as? Bool == true
             pointerQuery = following ? (id, true) : nil
             position = CGPoint(x: x / width, y: y / height)
         case "text_focus":
@@ -577,12 +590,12 @@ final class ViewerSession: ObservableObject {
 
     func commandChanged(_ vk: UInt16, active: Bool) {
         guard canControl else { return }
-        sendKeys(keyboard.command(vk, active: active, windows: features.windowsShortcuts))
+        sendKeys(keyboard.command(vk, active: active, windows: features.windowsHost))
     }
 
     func macDown(_ key: ViewerKey, flags: NSEvent.ModifierFlags, equivalent: Bool) {
         guard canControl else { return }
-        sendKeys(keyboard.macDown(key, flags: flags, equivalent: equivalent, windows: features.windowsShortcuts))
+        sendKeys(keyboard.macDown(key, flags: flags, equivalent: equivalent, windows: features.windowsHost))
     }
     #endif
 
@@ -630,19 +643,19 @@ final class ViewerSession: ObservableObject {
         guard cursorInVideo != included else { return }
         cancelPointerQuery()
         cursorInVideo = included
-        pointerKnown = false
+        pointerKnown = !included && !supportsCursorSync
         onPointerChanged?()
-        if !included { requestPointerPosition() }
+        if tracksPointer { requestPointerPosition() }
     }
 
     func requestPointerPosition() {
         // Older hosts ignore this request. Keep the last known position until a matching reply.
-        guard canControl, buttons.isEmpty, pendingMove == nil else { return }
+        guard canQueryPointer, buttons.isEmpty, pendingMove == nil else { return }
         cancelPointerQuery()
         pointerQueryID &+= 1
         pointerQuery = (pointerQueryID, false)
         var message: [String: Any] = ["type": "query_pointer_position", "id": pointerQueryID]
-        if localCursor && !cursorInVideo { message["follow"] = true }
+        if tracksPointer { message["follow"] = true }
         commandSocket?.send(message)
     }
 
@@ -661,7 +674,7 @@ final class ViewerSession: ObservableObject {
     }
 
     private func resumePointerWhenIdle() {
-        guard localCursor, !cursorInVideo, buttons.isEmpty, resumePointer == nil else { return }
+        guard tracksPointer, buttons.isEmpty, resumePointer == nil else { return }
         resumePointer = Task { [weak self] in
             while !Task.isCancelled {
                 do { try await Task.sleep(nanoseconds: 100_000_000) } catch { return }
