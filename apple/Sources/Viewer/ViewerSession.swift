@@ -636,7 +636,19 @@ final class ViewerSession: ObservableObject {
         guard number == 0, features.textInput else { return }
         focusID &+= 1
         pendingFocus = (focusID, CACurrentMediaTime() + 2)
-        commandSocket?.send(["type": "query_text_focus", "id": focusID])
+        let id = focusID
+        #if os(iOS)
+        if !features.windowsHost {
+            // Mac hosts consume one query per click. Allow time for window activation first.
+            Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 180_000_000)
+                guard let self, self.pendingFocus?.id == id, self.canControl else { return }
+                self.commandSocket?.send(["type": "query_text_focus", "id": id])
+            }
+            return
+        }
+        #endif
+        commandSocket?.send(["type": "query_text_focus", "id": id])
     }
 
     private func setCursorInVideo(_ included: Bool) {

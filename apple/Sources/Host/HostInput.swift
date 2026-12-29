@@ -123,20 +123,23 @@ struct HostFocusQuery {
         pending = nil
     }
 
-    mutating func request(id: UInt32, read: @escaping (CGPoint) async -> Bool?,
+    mutating func request(id: UInt32, caret: @escaping @Sendable (CGPoint) async -> Bool = { _ in false },
+                          read: @escaping (CGPoint) async -> Bool?,
                           reply: @escaping ([String: Any]) -> Void) {
         guard let point else { return }
         self.point = nil
         pending = Task {
-            // Give the target application time to process the posted click.
-            do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
-            guard var editable = await read(point), !Task.isCancelled else { return }
-            // Some editors activate the window before moving focus into the field.
-            if !editable {
-                do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
-                guard let updated = await read(point), !Task.isCancelled else { return }
-                editable = updated
+            async let blinking = caret(point)
+            // Window activation can briefly leave the system without a focused element.
+            var editable: Bool?
+            for delay in [100, 150, 300] {
+                do { try await Task.sleep(for: .milliseconds(delay)) } catch { return }
+                editable = await read(point)
+                guard !Task.isCancelled else { return }
+                if editable == true { break }
             }
+            if editable != true, await blinking { editable = true }
+            guard !Task.isCancelled, let editable else { return }
             reply(["type": "text_focus", "id": id, "editable": editable])
         }
     }
@@ -154,14 +157,14 @@ actor HostTextFocus {
         }
     }
 
-    func read(pid: pid_t, at point: CGPoint) -> Bool? {
+    func read(at point: CGPoint) -> Bool? {
         guard !Task.isCancelled, CGPreflightPostEventAccess(), AXIsProcessTrusted() else { return nil }
-        let app = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(app, 0.12)
+        // A panel can receive keyboard focus before the frontmost application changes.
+        let system = AXUIElementCreateSystemWide()
         var raw: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &raw) == .success,
+        guard AXUIElementCopyAttributeValue(system, kAXFocusedUIElementAttribute as CFString, &raw) == .success,
               let raw, CFGetTypeID(raw) == AXUIElementGetTypeID() else { return false }
-        let element = raw as! AXUIElement
+        var element = raw as! AXUIElement
         AXUIElementSetMessagingTimeout(element, 0.12)
         func attribute(_ name: String) -> CFTypeRef? {
             var value: CFTypeRef?
@@ -183,11 +186,19 @@ actor HostTextFocus {
                   AXValueGetValue(size as! AXValue, .cgSize, &rect.size) else { return nil }
             return rect
         }
+        // Web editors can focus a child node inside the editable control.
+        let ancestor = attribute(kAXEditableAncestorAttribute)
+        let role = attribute(kAXRoleAttribute) as? String
+        if ![kAXTextFieldRole, kAXTextAreaRole, kAXComboBoxRole].contains(role ?? ""),
+           let ancestor,
+           CFGetTypeID(ancestor) == AXUIElementGetTypeID(), !CFEqual(ancestor, element) {
+            element = ancestor as! AXUIElement
+            AXUIElementSetMessagingTimeout(element, 0.12)
+        }
         return Self.isEditable(role: attribute(kAXRoleAttribute) as? String,
                                subrole: attribute(kAXSubroleAttribute) as? String,
                                enabled: attribute(kAXEnabledAttribute) as? Bool,
-                               writable: writable(kAXSelectedTextAttribute) || writable(kAXValueAttribute)
-                                   || attribute(kAXEditableAncestorAttribute) != nil,
+                               writable: ancestor != nil || writable(kAXSelectedTextAttribute) || writable(kAXValueAttribute),
                                frame: frame(), at: point)
     }
 }

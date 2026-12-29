@@ -337,9 +337,11 @@ final class HostCapture: NSObject, SCStreamDelegate {
             }
         case "query_text_focus":
             guard video.readyForInput, !requested.viewOnly, let id = command.id else { return }
-            input.focus.request(id: id, read: { [textFocus] point in
-                guard let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier else { return nil }
-                return await textFocus.read(pid: pid, at: point)
+            let area = CGDisplayBounds(displayID)
+            input.focus.request(id: id, caret: { [video] point in
+                await video.detectCaret(at: point, in: area)
+            }, read: { [textFocus] point in
+                await textFocus.read(at: point)
             }) { [weak self] response in
                 guard let self, self.active else { return }
                 self.server.sendJSON(response)
@@ -452,6 +454,72 @@ final class HostCapture: NSObject, SCStreamDelegate {
             let elapsed = Int((DispatchTime.now().uptimeNanoseconds - started) / 1_000_000)
             self.rate.sendMS = max(self.rate.sendMS, elapsed)
         }
+    }
+}
+
+/// One probe per click. Only the video queue touches its previous luma sample.
+struct HostCaret {
+    private var previous = [UInt8]()
+    private var region = CGRect.zero
+    private var edge: (rect: CGRect, brighter: Bool, time: Int)?
+
+    mutating func observe(_ image: CVPixelBuffer, area: CGRect, at point: CGPoint, milliseconds: Int) -> Bool {
+        guard area.contains(point),
+              CVPixelBufferGetPixelFormatType(image) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange else { return false }
+        let width = CVPixelBufferGetWidthOfPlane(image, 0), height = CVPixelBufferGetHeightOfPlane(image, 0)
+        let sx = CGFloat(width) / area.width, sy = CGFloat(height) / area.height
+        // Empty chat composers place the caret at the start of the line, even for a tap near the right.
+        let crop = CGRect(x: (point.x - area.minX - 440) * sx, y: (point.y - area.minY - 76) * sy,
+                          width: 508 * sx, height: 120 * sy).integral
+            .intersection(CGRect(x: 0, y: 0, width: width, height: height))
+        guard !crop.isEmpty, CVPixelBufferLockBaseAddress(image, .readOnly) == kCVReturnSuccess else { return false }
+        defer { CVPixelBufferUnlockBaseAddress(image, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddressOfPlane(image, 0) else { return false }
+        let stride = CVPixelBufferGetBytesPerRowOfPlane(image, 0)
+        let w = Int(crop.width), h = Int(crop.height)
+        let start = base.assumingMemoryBound(to: UInt8.self) + Int(crop.minY) * stride + Int(crop.minX)
+        if region != crop {
+            region = crop
+            edge = nil
+            previous = Array(repeating: 0, count: w * h)
+            for y in 0..<h {
+                previous.withUnsafeMutableBufferPointer { buffer in
+                    (buffer.baseAddress! + y * w).update(from: start + y * stride, count: w)
+                }
+            }
+            return false
+        }
+
+        var left = w, right = -1, top = h, bottom = -1, changes = 0, balance = 0
+        for y in 0..<h {
+            let row = start + y * stride
+            for x in 0..<w {
+                let i = y * w + x
+                let delta = Int(row[x]) - Int(previous[i])
+                previous[i] = row[x]
+                guard abs(delta) >= 24 else { continue }
+                left = min(left, x)
+                right = max(right, x)
+                top = min(top, y)
+                bottom = y
+                changes += 1
+                balance += delta > 0 ? 1 : -1
+            }
+        }
+        guard changes > 0 else { return false }
+        let rect = CGRect(x: left, y: top, width: right - left + 1, height: bottom - top + 1)
+        guard rect.width <= ceil(3 * sx), rect.height >= max(5, 8 * sy), rect.height <= ceil(38 * sy),
+              rect.height >= 4 * rect.width, changes * 2 >= Int(rect.width * rect.height),
+              abs(balance) * 5 >= changes * 4 else {
+            edge = nil
+            return false
+        }
+        let brighter = balance > 0
+        if let edge, edge.brighter != brighter, (220...850).contains(milliseconds - edge.time),
+           abs(edge.rect.midX - rect.midX) <= 1, abs(edge.rect.midY - rect.midY) <= 2,
+           abs(edge.rect.height - rect.height) <= 3 { return true }
+        edge = (rect, brighter, milliseconds)
+        return false
     }
 }
 
@@ -591,6 +659,29 @@ final class HostVideoOutput: NSObject, SCStreamOutput, @unchecked Sendable {
               let status = info.first?[.status] as? Int, status == SCFrameStatus.complete.rawValue,
               let image = sample.imageBuffer else { return }
         capture(image)
+    }
+
+    func detectCaret(at point: CGPoint, in area: CGRect) async -> Bool {
+        let start = DispatchTime.now().uptimeNanoseconds
+        var detector = HostCaret()
+        // Poll the latest frame because ScreenCaptureKit can idle between blinks.
+        while !Task.isCancelled {
+            do { try await Task.sleep(for: .milliseconds(120)) } catch { return false }
+            let elapsed = Int((DispatchTime.now().uptimeNanoseconds - start) / 1_000_000)
+            guard elapsed <= 1480 else { break }
+            let result: (HostCaret, Bool) = await withCheckedContinuation { continuation in
+                queue.async { [detector] in
+                    var next = detector
+                    let found = self.latest.map {
+                        next.observe($0, area: area, at: point, milliseconds: elapsed)
+                    } ?? false
+                    continuation.resume(returning: (next, found))
+                }
+            }
+            if result.1 { return true }
+            detector = result.0
+        }
+        return false
     }
 
     func capture(_ image: CVPixelBuffer) {

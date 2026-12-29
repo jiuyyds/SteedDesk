@@ -579,6 +579,24 @@ impl DesktopCapturer {
     fn capture_gdi(&mut self) -> Result<CapturedFrame<'_>, String> {
         attach_to_input_desktop();
         let (w, h) = query_primary_screen_size();
+        let tmp_buf = Self::read_region(CaptureRect { left: 0, top: 0, width: w, height: h })?;
+        self.desktop_left = 0;
+        self.desktop_top = 0;
+        self.desktop_width = w;
+        self.desktop_height = h;
+        self.width = w as u32;
+        self.height = h as u32;
+        self.buf = tmp_buf;
+        self.has_valid_frame = true;
+        Ok(CapturedFrame {
+            width: self.width,
+            height: self.height,
+            bgra: &self.buf,
+        })
+    }
+
+    pub(super) fn read_region(rect: CaptureRect) -> Result<Vec<u8>, String> {
+        let (w, h) = (rect.width, rect.height);
         if w <= 0 || h <= 0 {
             return Err("invalid screen dimensions".to_string());
         }
@@ -607,7 +625,7 @@ impl DesktopCapturer {
             }
 
             let old = SelectObject(mem_dc, bmp);
-            let blt_ok = BitBlt(mem_dc, 0, 0, w, h, screen_dc, 0, 0, SRCCOPY);
+            let blt_ok = BitBlt(mem_dc, 0, 0, w, h, screen_dc, rect.left, rect.top, SRCCOPY);
             let _ = SelectObject(mem_dc, old);
 
             if blt_ok.is_err() {
@@ -646,25 +664,12 @@ impl DesktopCapturer {
             let _ = DeleteDC(mem_dc);
             let _ = ReleaseDC(None, screen_dc);
 
-            if scanlines == 0 {
+            if scanlines != h {
                 return Err(format!("GetDIBits failed: {err}"));
             }
         }
 
-        let _ = RECT::default();
-        self.desktop_left = 0;
-        self.desktop_top = 0;
-        self.desktop_width = w;
-        self.desktop_height = h;
-        self.width = wu;
-        self.height = hu;
-        self.buf = tmp_buf;
-        self.has_valid_frame = true;
-        Ok(CapturedFrame {
-            width: self.width,
-            height: self.height,
-            bgra: &self.buf,
-        })
+        Ok(tmp_buf)
     }
 }
 

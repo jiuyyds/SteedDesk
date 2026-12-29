@@ -2,7 +2,7 @@ use std::ffi::c_void;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use freedesk_core::protocol::{parse_input_packet, InputCommand, ServerMessage};
+use freedesk_core::protocol::{InputCommand, ServerMessage};
 use windows::Win32::Foundation::POINT;
 use windows::Win32::System::StationsAndDesktops::{
     CloseDesktop, GetThreadDesktop, GetUserObjectInformationW, OpenInputDesktop, SetThreadDesktop,
@@ -185,8 +185,8 @@ impl InputDispatcher {
         }
     }
 
-    pub fn dispatch(&self, data: &[u8], capture_rect: CaptureRect) {
-        if let (Some(tx), Some(cmd)) = (&self.tx, parse_input_packet(data)) {
+    pub fn dispatch(&self, cmd: InputCommand, capture_rect: CaptureRect) {
+        if let Some(tx) = &self.tx {
             let _ = tx.send(InputRequest::Packet(cmd, capture_rect));
         }
     }

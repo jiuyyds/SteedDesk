@@ -12,6 +12,7 @@ struct HostTests {
         try framing()
         inputQueries()
         editableFocus()
+        blinkingCaret()
         try await focusResponses()
         try inputAndOptions()
         try adaptiveQuality()
@@ -305,6 +306,41 @@ struct HostTests {
         precondition(!accepts("AXTextField", point: .zero), "An unrelated click left the old field focused")
     }
 
+    static func blinkingCaret() {
+        for scale in [1, 2] {
+            var buffer: CVPixelBuffer?
+            let format = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+            precondition(CVPixelBufferCreate(nil, 640 * scale, 360 * scale, format, nil, &buffer) == noErr)
+            let image = buffer!
+            let area = CGRect(x: 40, y: 20, width: 640, height: 360)
+            let click = CGPoint(x: 340, y: 200)
+            var detector = HostCaret()
+            func sample(_ ms: Int, x: Int = 80, width: Int = 1, height: Int = 18, visible: Bool) -> Bool {
+                CVPixelBufferLockBaseAddress(image, [])
+                let plane = CVPixelBufferGetBaseAddressOfPlane(image, 0)!
+                let stride = CVPixelBufferGetBytesPerRowOfPlane(image, 0)
+                memset(plane, 210, stride * 360 * scale)
+                if visible {
+                    for y in 170 * scale..<(170 + height) * scale {
+                        memset(plane + y * stride + x * scale, 30, width * scale)
+                    }
+                }
+                CVPixelBufferUnlockBaseAddress(image, [])
+                return detector.observe(image, area: area, at: click, milliseconds: ms)
+            }
+            precondition(!sample(0, visible: true) && !sample(200, visible: true))
+            precondition(!sample(400, visible: false) && !sample(600, visible: false))
+            precondition(sample(900, visible: true), "Caret may be left of the tap in an empty editor")
+            for (x, width, height, delay) in [(80, 12, 18, 500), (80, 1, 70, 500),
+                                             (500, 1, 18, 500), (80, 1, 18, 80)] {
+                detector = HostCaret()
+                precondition(!sample(0, visible: false))
+                precondition(!sample(300, x: x, width: width, height: height, visible: true))
+                precondition(!sample(300 + delay, visible: false))
+            }
+        }
+    }
+
     @MainActor static func focusResponses() async throws {
         var focus = HostFocusQuery()
         var replies = [[String: Any]]()
@@ -325,15 +361,32 @@ struct HostTests {
         try await Task.sleep(for: .milliseconds(180))
         precondition(replies.count == 1, "A cancelled request replied after the session ended")
 
-        var editable = false
+        var probes = 0
         focus.button(.left, down: false, at: CGPoint(x: 80, y: 40))
         focus.request(id: 5, read: { _ in
-            defer { editable = true }
-            return editable
+            probes += 1
+            return probes == 1 ? nil : probes >= 3
         }) { replies.append($0) }
         for _ in 0..<50 where replies.count == 1 { try await Task.sleep(for: .milliseconds(20)) }
         precondition(replies.count == 2 && replies.last?["editable"] as? Bool == true,
                      "An editor that gains focus after the first probe should open the keyboard")
+
+        let point = CGPoint(x: 100, y: 50)
+        focus.button(.left, down: false, at: point)
+        focus.request(id: 6, caret: { $0 == point }, read: { _ in nil }) { replies.append($0) }
+        for _ in 0..<60 where replies.count == 2 { try await Task.sleep(for: .milliseconds(20)) }
+        precondition(replies.count == 3 && replies.last?["id"] as? UInt32 == 6 &&
+                     replies.last?["editable"] as? Bool == true, "A blink can confirm focus without AX")
+
+        focus.button(.left, down: false, at: point)
+        focus.request(id: 7, caret: { _ in
+            try? await Task.sleep(for: .milliseconds(900))
+            return true
+        }, read: { _ in false }) { replies.append($0) }
+        try await Task.sleep(for: .milliseconds(650))
+        focus.button(.left, down: true, at: .zero)
+        try await Task.sleep(for: .milliseconds(350))
+        precondition(replies.count == 3, "A new click must cancel an outstanding blink probe")
     }
 
     static func cursorVisibility() throws {

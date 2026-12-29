@@ -12,7 +12,8 @@ use freedesk_core::protocol::scale::{
 };
 use freedesk_core::protocol::terminal::TerminalServerMsg;
 use freedesk_core::protocol::{
-    AbrController, ControlCommand, HelloPayload, ServerMessage, StreamOptions, VideoPacket,
+    parse_input_packet, AbrController, ControlCommand, HelloPayload, InputCommand, ServerMessage,
+    StreamOptions, VideoPacket,
     DEFAULT_STREAM_PORT,
 };
 use freedesk_windows_clipboard::sync_engine::{
@@ -647,9 +648,15 @@ async fn handle_stream_client(
     // Only controllers may enqueue input on the thread that samples the pointer.
     let input_dispatcher = pointer_dispatcher.as_ref().filter(|_| !view_only);
     let focus_tx = ctrl_out_tx.clone();
-    let focus_queries = text_focus::start(view_only, text_focus::detect, move |id, editable| {
-        let _ = focus_tx.try_send(OutboundMsg::Text(ServerMessage::TextFocus { id, editable }));
-    });
+    let mut tap = None;
+    let focus_queries = text_focus::start(
+        view_only,
+        text_focus::detect,
+        |rect| DesktopCapturer::read_region(rect).ok(),
+        move |id, editable| {
+            let _ = focus_tx.try_send(OutboundMsg::Text(ServerMessage::TextFocus { id, editable }));
+        },
+    );
 
     loop {
         tokio::select! {
@@ -669,8 +676,21 @@ async fn handle_stream_client(
             incoming = ws_source.next() => {
                 match incoming {
                     Some(Ok(Message::Binary(data))) => {
-                        if let Some(ref dispatcher) = input_dispatcher {
-                            dispatcher.dispatch(&data, capture_rect.load());
+                        if let Some(dispatcher) = input_dispatcher {
+                            let Some(cmd) = parse_input_packet(&data) else { continue };
+                            let area = capture_rect.load();
+                            if matches!(cmd, InputCommand::MouseButton { .. } | InputCommand::MouseButtonRelative { .. }) {
+                                if let Some(queries) = &focus_queries {
+                                    let _ = queries.send(None);
+                                }
+                                tap = match cmd {
+                                    InputCommand::MouseButton { button: 0, down: false, norm_x, norm_y } =>
+                                        text_focus::caret_region(area, norm_x, norm_y)
+                                            .map(|rect| (Instant::now(), area, rect)),
+                                    _ => None,
+                                };
+                            }
+                            dispatcher.dispatch(cmd, area);
                         }
                     }
                     Some(Ok(Message::Text(txt))) => {
@@ -686,7 +706,12 @@ async fn handle_stream_client(
                                 }
                                 ControlCommand::QueryTextFocus { id } => {
                                     if let Some(queries) = &focus_queries {
-                                        let _ = queries.send(id);
+                                        // Only sample a fresh left click on the currently shared monitor.
+                                        let region = tap.take()
+                                            .filter(|(time, area, _)| time.elapsed() < Duration::from_secs(1)
+                                                && *area == capture_rect.load())
+                                            .map(|(_, _, rect)| rect);
+                                        let _ = queries.send(Some((id, region)));
                                     }
                                 }
                                 ControlCommand::QueryPointerPosition { id, follow } => {
