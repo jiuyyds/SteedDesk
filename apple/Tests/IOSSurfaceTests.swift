@@ -3,6 +3,20 @@ import UIKit
 /// Exercise the same controls used by the viewer in a foreground simulator window.
 @MainActor
 enum IOSSurfaceTests {
+    static func latencyUpdates() {
+        for route in ["lan", "p2p", "relay"] {
+            let host = route == "lan" ? "192.168.1.2" : "127.0.0.1"
+            let url = URL(string: "ws://\(host):48191/stream?secret=x&route=\(route)&rtt_ms=1.25")!
+            let session = ViewerSession(url: url)
+            defer { session.stop() }
+            precondition(session.rtt == 1.25)
+            session.receiveControl(#"{"type":"telemetry","rtt_ms":12}"#)
+            precondition(session.rtt == 12)
+            session.receiveControl(#"{"type":"telemetry","rtt_ms":0}"#)
+            precondition(session.rtt == 0)
+        }
+    }
+
     static func localPointer() {
         let pointer = ViewerPointerOverlay()
         let parent = CALayer()
@@ -35,6 +49,7 @@ enum IOSSurfaceTests {
     }
 
     static func run(in view: UIView) {
+        latencyUpdates()
         localPointer()
         let session = ViewerSession(url: URL(string: "ws://127.0.0.1:48191/stream?secret=x")!)
         session.receiveControl(#"{"type":"hello","supports_text_input":true}"#)

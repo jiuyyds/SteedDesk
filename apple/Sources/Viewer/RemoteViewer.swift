@@ -167,8 +167,12 @@ struct RemoteViewer: View {
 
     private var badges: some View {
         HStack(spacing: 6) {
+            Text(latency)
+                .foregroundStyle(session.endpoint?.isLAN == true ? Color.green : Color.white)
+                .accessibilityLabel("时延 \(latency)")
+                .layoutPriority(1)
             if session.endpoint?.isLAN == true {
-                Text("LAN 直连 · \(latency)").foregroundStyle(.green)
+                Text("LAN 直连").foregroundStyle(.green)
             }
             if session.viewOnly { Text("仅观看").foregroundStyle(.yellow) }
         }
