@@ -282,10 +282,10 @@ struct ViewerSurface: UIViewRepresentable {
                     let width = input.widthAnchor.constraint(equalToConstant: 320)
                     width.priority = .defaultHigh
                     NSLayoutConstraint.activate([
-                        input.centerXAnchor.constraint(equalTo: centerXAnchor),
                         input.bottomAnchor.constraint(equalTo: keyboardLayoutGuide.topAnchor, constant: -6),
+                        input.centerXAnchor.constraint(equalTo: safeAreaLayoutGuide.centerXAnchor),
                         input.heightAnchor.constraint(equalToConstant: 34),
-                        input.widthAnchor.constraint(lessThanOrEqualTo: widthAnchor, constant: -16),
+                        input.widthAnchor.constraint(lessThanOrEqualTo: safeAreaLayoutGuide.widthAnchor, constant: -16),
                         width
                     ])
                 }

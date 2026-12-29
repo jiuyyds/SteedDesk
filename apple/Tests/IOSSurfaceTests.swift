@@ -172,8 +172,25 @@ enum IOSSurfaceTests {
         precondition(!left.isSelected && !hold.isSelected && actions.last == .drag(false))
         let field = canvas.subviews.compactMap { $0 as? ViewerTextField }.first!
         precondition(field.isFirstResponder)
-        field.resignFirstResponder()
-        precondition(!session.keyboardVisible)
+        canvas.layoutIfNeeded()
+        precondition(!buttons(in: canvas).contains { $0.accessibilityLabel == "收起键盘" })
+        session.click(0, at: .zero)
+        if UIDevice.current.userInterfaceIdiom == .phone {
+            let accessory = field.inputAccessoryView as! UIInputView
+            precondition(accessory.inputViewStyle == .keyboard)
+            accessory.layoutIfNeeded()
+            let dismiss = buttons(in: accessory).first { $0.accessibilityLabel == "收起键盘" }!
+            precondition(dismiss.currentImage != nil && dismiss.bounds.width >= 44 && dismiss.bounds.height >= 44)
+            dismiss.sendActions(for: .touchUpInside)
+        } else {
+            let toolbar = field.inputAccessoryView as! UIToolbar
+            let dismiss = toolbar.items!.last!
+            precondition(toolbar.bounds.height >= 44 && dismiss.title == "收起键盘")
+            precondition(UIApplication.shared.sendAction(dismiss.action!, to: dismiss.target, from: dismiss, for: nil))
+        }
+        precondition(!field.isFirstResponder)
+        session.receiveControl(#"{"type":"text_focus","id":2,"editable":true}"#)
+        precondition(!session.keyboardVisible, "A late focus reply must not reopen the keyboard")
         canvas.update(mouse: false, fitRequest: 0)
         precondition(field.superview == nil && canvas.isFirstResponder)
         canvas.update(mouse: true, fitRequest: 0)

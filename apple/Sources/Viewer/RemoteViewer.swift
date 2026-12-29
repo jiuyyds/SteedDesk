@@ -205,9 +205,12 @@ struct RemoteViewer: View {
                             .foregroundStyle(mouse ? Color.accentColor : .white)
                     }
                     .disabled(session.videoSize == .zero)
-                    Button { session.setKeyboard(!session.keyboardVisible) } label: {
+                    Button {
+                        session.setKeyboard(!session.keyboardVisible)
+                    } label: {
                         icon(session.keyboardVisible ? "收起键盘" : "显示键盘",
-                             session.keyboardVisible ? "keyboard.chevron.compact.down" : "keyboard")
+                             session.keyboardVisible ? "keyboard.fill" : "keyboard")
+                            .foregroundStyle(session.keyboardVisible ? Color.accentColor : .white)
                     }
                     if sizeClass != .compact { shortcutMenu }
                     #else
